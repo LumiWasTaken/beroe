@@ -1,0 +1,18 @@
+[package]
+name = "beroe-ui"
+description = "OpenGL ES 2.0 / OpenGL renderer, D-pad focus router, and Jellyfin TV screens for Beroe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "beroe_ui"
+path = "src/lib.rs"
+
+[dependencies]
+fontdue = "0.9"
+beroe-backend = { workspace = true }
+beroe-models = { workspace = true }
+log = "0.4"

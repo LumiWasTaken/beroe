@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.beroe.app</id>
+  <name>Beroe</name>
+  <summary>Unofficial native Jellyfin TV and desktop client</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MPL-2.0</project_license>
+  <developer id="org.beroe">
+    <name>Beroe Contributors</name>
+  </developer>
+  <launchable type="desktop-id">org.beroe.app.desktop</launchable>
+  <description>
+    <p>
+      Unofficial native Jellyfin client written in Rust with an OpenGL 10-foot interface
+      and runtime libmpv video playback.
+    </p>
+    <ul>
+      <li>D-pad, keyboard, mouse, and game controller navigation</li>
+      <li>Hardware-decoded video and ASS/SSA subtitle rendering via libmpv OpenGL FBO</li>
+      <li>LAN server discovery, QuickConnect sign-in, and playback progress sync</li>
+      <li>MediaSegment intro/outro prompts and chapter selection</li>
+    </ul>
+  </description>
+  <url type="homepage">https://github.com/LumiWasTaken/beroe</url>
+  <url type="bugtracker">https://github.com/LumiWasTaken/beroe/issues</url>
+  <url type="vcs-browser">https://github.com/LumiWasTaken/beroe</url>
+  <provides>
+    <binary>beroe</binary>
+  </provides>
+  <requires>
+    <display_length compare="ge">720</display_length>
+  </requires>
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <control>gamepad</control>
+    <control>tv-remote</control>
+  </recommends>
+  <branding>
+    <color type="primary" scheme_preference="light">#44bae1</color>
+    <color type="primary" scheme_preference="dark">#00455c</color>
+  </branding>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-30">
+      <description>
+        <p>Initial desktop and Smart TV release with SDL2 OpenGL windowing and runtime libmpv FBO playback.</p>
+      </description>
+    </release>
+  </releases>
+</component>

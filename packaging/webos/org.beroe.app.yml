@@ -1,0 +1,17 @@
+title: Beroe
+iconUri: https://raw.githubusercontent.com/LumiWasTaken/beroe/main/packaging/webos/largeIcon.png
+manifestUrl: https://github.com/LumiWasTaken/beroe/releases/latest/download/org.beroe.app.manifest.json
+category: homemedia
+group: jellyfin
+pool: main
+requirements:
+  webosRelease: '>=5.0'
+description: |
+  Unofficial Jellyfin client for LG webOS 5+ TVs written in Rust.
+
+  ### Features
+
+  * OpenGL ES 2.0 10-foot interface with Magic Remote pointer, wheel, and D-pad navigation
+  * Hardware video decode and eARC audio passthrough via webOS `libNDL_media`
+  * LAN server discovery, Quick Connect sign-in, and playback progress sync
+  * Client-side SRT/VTT subtitle rendering and server-side fMP4 HLS burn-in for ASS/PGS tracks

@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="beroe-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#171d24" />
+      <stop offset="100%" stop-color="#101010" />
+    </linearGradient>
+    <linearGradient id="beroe-accent" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#aa5cc3" />
+      <stop offset="55%" stop-color="#229ed9" />
+      <stop offset="100%" stop-color="#00a4dc" />
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#beroe-bg)" />
+  <path
+    d="M128 54 C164 54 184 78 184 114 L184 156 C184 182 164 202 138 202 L118 202 C92 202 72 182 72 156 L72 114 C72 78 92 54 128 54 Z"
+    fill="none"
+    stroke="url(#beroe-accent)"
+    stroke-width="18"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M114 104 L114 148 L153 126 Z"
+    fill="url(#beroe-accent)"
+    stroke="url(#beroe-accent)"
+    stroke-width="10"
+    stroke-linejoin="round"
+  />
+</svg>

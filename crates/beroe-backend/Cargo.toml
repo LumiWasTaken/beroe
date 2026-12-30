@@ -1,0 +1,16 @@
+[package]
+name = "beroe-backend"
+description = "Platform media player, input, capability, and host service traits for Beroe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "beroe_backend"
+path = "src/lib.rs"
+
+[dependencies]
+beroe-models = { workspace = true }
+serde = { workspace = true }

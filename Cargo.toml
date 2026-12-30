@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/beroe-models",
+    "crates/beroe-backend",
+    "crates/beroe-core",
+    "crates/beroe-ui",
+    "crates/beroe-desktop",
+    "crates/beroe-webos",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+repository = "https://github.com/LumiWasTaken/beroe"
+rust-version = "1.82"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+beroe-models = { path = "crates/beroe-models" }
+beroe-backend = { path = "crates/beroe-backend" }
+beroe-core = { path = "crates/beroe-core" }
+beroe-ui = { path = "crates/beroe-ui" }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

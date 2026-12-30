@@ -1,0 +1,1632 @@
+use std::collections::{HashSet, VecDeque};
+
+pub use beroe_backend as backend;
+pub use beroe_models as models;
+
+use beroe_backend::{
+    InputEvent, KeyCode, PlayerEvent, PointerButton, PointerIdleTracker, RenderMode, VideoRect,
+};
+use beroe_models::{
+    AppAction, AuthSession, CoreEvent, DecodedImageBitmap, HomeFeed, ItemDetailBundle, LibraryView,
+    PlaybackPlan, SavedAccountsState, SearchResults, SubtitleTrackData, UserSettings,
+};
+
+pub mod render;
+pub mod screens;
+pub mod theme;
+
+pub use render::{
+    BatchRenderer, CardDrawParams, FontWeight, FrameConfig, FrameStats, GlApi, GlError, GlFlavor,
+    SdfRectSpec, TextAlign, TextRenderer, TextureCache, TextureHandle, UiRenderer, UvRect,
+    PLAYBACK_TEXTURE_FLOOR_BYTES, TV_TEXTURE_VRAM_BUDGET_BYTES,
+};
+pub use screens::{
+    DetailScreen, HomeScreen, LibraryScreen, OnboardingScreen, OnboardingStep, PlayerOsd,
+    ScreenCanvas, SearchScreen, SettingsRowId, SettingsScreen, TopHeaderBar,
+};
+pub use theme::{
+    palette, CardMetrics, Color, FocusAnimator, JellyfinTvTheme, LinearGradient, Rect,
+    SpringScroller, TypographyScale, BASE_EM_PX,
+};
+
+use screens::keyboard::{
+    paint_tv_button, step_focus_progress, FontWeight as CanvasFontWeight, QuadStyle,
+    TextAlign as CanvasTextAlign, TextStyle, TvColors, UiColor, UiRect, LOGICAL_HEIGHT,
+    LOGICAL_WIDTH,
+};
+use screens::{
+    DetailFocusSnapshot, DetailNavSignal, HeaderTabId, HomeFocusSnapshot, HomeNavSignal,
+    LibraryFocusSnapshot, LibraryNavSignal, PlayerNavSignal, SearchFocusSnapshot, SearchNavSignal,
+    SettingsNavSignal,
+};
+
+pub type GlRenderer = UiRenderer;
+pub const LOGICAL_CANVAS_WIDTH: u32 = 1920;
+pub const LOGICAL_CANVAS_HEIGHT: u32 = 1080;
+
+const ERROR_TOAST_DURATION_SEC: f32 = 4.5;
+const MAX_ROUTE_STACK_DEPTH: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScreenId {
+    Onboarding,
+    Home,
+    Library,
+    Search,
+    Detail,
+    Player,
+    Settings,
+}
+
+#[derive(Clone, Debug)]
+enum RouteEntry {
+    Onboarding,
+    Home {
+        saved_focus: Option<HomeFocusSnapshot>,
+    },
+    Library {
+        screen: Box<LibraryScreen>,
+        saved_focus: Option<LibraryFocusSnapshot>,
+    },
+    Search {
+        screen: Box<SearchScreen>,
+        saved_focus: Option<SearchFocusSnapshot>,
+    },
+    Detail {
+        screen: Box<DetailScreen>,
+        saved_focus: Option<DetailFocusSnapshot>,
+    },
+    Player {
+        screen: Box<PlayerOsd>,
+    },
+    Settings {
+        screen: Box<SettingsScreen>,
+    },
+}
+
+impl RouteEntry {
+    const fn id(&self) -> ScreenId {
+        match self {
+            Self::Onboarding => ScreenId::Onboarding,
+            Self::Home { .. } => ScreenId::Home,
+            Self::Library { .. } => ScreenId::Library,
+            Self::Search { .. } => ScreenId::Search,
+            Self::Detail { .. } => ScreenId::Detail,
+            Self::Player { .. } => ScreenId::Player,
+            Self::Settings { .. } => ScreenId::Settings,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RouterSignal {
+    Back,
+    Home { favorites: bool },
+    Search,
+    Settings { focus_row: Option<SettingsRowId> },
+    ExitPrompt,
+}
+
+impl From<HomeNavSignal> for RouterSignal {
+    fn from(s: HomeNavSignal) -> Self {
+        match s {
+            HomeNavSignal::OpenSearch => Self::Search,
+            HomeNavSignal::OpenSettings => Self::Settings { focus_row: None },
+            HomeNavSignal::OpenUserMenu => Self::Settings {
+                focus_row: Some(SettingsRowId::SwitchUser),
+            },
+            HomeNavSignal::RequestExitPrompt => Self::ExitPrompt,
+        }
+    }
+}
+
+impl From<LibraryNavSignal> for RouterSignal {
+    fn from(s: LibraryNavSignal) -> Self {
+        match s {
+            LibraryNavSignal::NavigateBack => Self::Back,
+            LibraryNavSignal::JumpToHome { favorites_tab } => Self::Home {
+                favorites: favorites_tab,
+            },
+            LibraryNavSignal::OpenSearch => Self::Search,
+            LibraryNavSignal::OpenSettings => Self::Settings { focus_row: None },
+            LibraryNavSignal::OpenUserMenu => Self::Settings {
+                focus_row: Some(SettingsRowId::SwitchUser),
+            },
+        }
+    }
+}
+
+impl From<DetailNavSignal> for RouterSignal {
+    fn from(s: DetailNavSignal) -> Self {
+        match s {
+            DetailNavSignal::NavigateBack => Self::Back,
+            DetailNavSignal::JumpToHome { favorites_tab } => Self::Home {
+                favorites: favorites_tab,
+            },
+            DetailNavSignal::OpenSearch => Self::Search,
+            DetailNavSignal::OpenSettings => Self::Settings { focus_row: None },
+            DetailNavSignal::OpenUserMenu => Self::Settings {
+                focus_row: Some(SettingsRowId::SwitchUser),
+            },
+        }
+    }
+}
+
+impl From<SearchNavSignal> for RouterSignal {
+    fn from(s: SearchNavSignal) -> Self {
+        match s {
+            SearchNavSignal::NavigateBack => Self::Back,
+            SearchNavSignal::JumpToHome { favorites_tab } => Self::Home {
+                favorites: favorites_tab,
+            },
+            SearchNavSignal::OpenSettings => Self::Settings { focus_row: None },
+            SearchNavSignal::OpenUserMenu => Self::Settings {
+                focus_row: Some(SettingsRowId::SwitchUser),
+            },
+        }
+    }
+}
+
+impl From<PlayerNavSignal> for RouterSignal {
+    fn from(PlayerNavSignal::NavigateBack: PlayerNavSignal) -> Self {
+        Self::Back
+    }
+}
+
+impl From<SettingsNavSignal> for RouterSignal {
+    fn from(s: SettingsNavSignal) -> Self {
+        match s {
+            SettingsNavSignal::NavigateBack => Self::Back,
+            SettingsNavSignal::JumpToHome { favorites_tab } => Self::Home {
+                favorites: favorites_tab,
+            },
+            SettingsNavSignal::OpenSearch => Self::Search,
+        }
+    }
+}
+
+pub struct GlScreenCanvas<'a> {
+    renderer: &'a mut UiRenderer,
+}
+
+impl<'a> GlScreenCanvas<'a> {
+    pub fn new(renderer: &'a mut UiRenderer) -> Self {
+        Self { renderer }
+    }
+}
+
+#[inline]
+const fn to_theme_rect(r: UiRect) -> Rect {
+    Rect::new(r.x, r.y, r.w, r.h)
+}
+
+#[inline]
+const fn to_theme_color(c: UiColor) -> Color {
+    Color::from_rgba8(c.r, c.g, c.b, c.a)
+}
+
+#[inline]
+const fn to_render_weight(w: CanvasFontWeight) -> FontWeight {
+    match w {
+        CanvasFontWeight::Regular => FontWeight::Regular,
+        CanvasFontWeight::Medium => FontWeight::Medium,
+        CanvasFontWeight::Bold => FontWeight::Bold,
+    }
+}
+
+#[inline]
+const fn to_render_align(a: CanvasTextAlign) -> TextAlign {
+    match a {
+        CanvasTextAlign::Left => TextAlign::Left,
+        CanvasTextAlign::Center => TextAlign::Center,
+        CanvasTextAlign::Right => TextAlign::Right,
+    }
+}
+
+impl ScreenCanvas for GlScreenCanvas<'_> {
+    fn draw_quad(&mut self, rect: UiRect, style: QuadStyle) {
+        let has_glow = style.shadow_blur > 0.01
+            && style.shadow_color.a > 0
+            && (style.shadow_color.r > 0 || style.shadow_color.g > 0 || style.shadow_color.b > 0);
+        let has_shadow = style.shadow_blur > 0.01 && style.shadow_color.a > 0 && !has_glow;
+        let has_border = style.border_width > 0.001 && style.border_color.a > 0;
+        let distinct_glow_and_border = has_glow
+            && has_border
+            && (style.border_color.r != style.shadow_color.r
+                || style.border_color.g != style.shadow_color.g
+                || style.border_color.b != style.shadow_color.b);
+
+        if distinct_glow_and_border {
+            let glow_spec = SdfRectSpec {
+                rect: to_theme_rect(rect),
+                fill: LinearGradient::solid(palette::TRANSPARENT),
+                corner_radius: style.radius,
+                border_width: 0.0,
+                border_color: to_theme_color(style.shadow_color),
+                glow_radius: style.shadow_blur,
+                shadow_offset_y: 0.0,
+                shadow_blur: 0.0,
+                shadow_alpha: 0.0,
+            };
+            self.renderer
+                .batch
+                .draw_sdf_rect(&self.renderer.gl, &glow_spec);
+        }
+
+        let border_color = if has_border {
+            to_theme_color(style.border_color)
+        } else if has_glow {
+            to_theme_color(style.shadow_color)
+        } else {
+            palette::TRANSPARENT
+        };
+        let spec = SdfRectSpec {
+            rect: to_theme_rect(rect),
+            fill: LinearGradient::solid(to_theme_color(style.fill)),
+            corner_radius: style.radius,
+            border_width: style.border_width,
+            border_color,
+            glow_radius: if has_glow && !distinct_glow_and_border {
+                style.shadow_blur
+            } else {
+                0.0
+            },
+            shadow_offset_y: if has_shadow {
+                CardMetrics::TV_1080P.shadow_offset_y_px
+            } else {
+                0.0
+            },
+            shadow_blur: if has_shadow { style.shadow_blur } else { 0.0 },
+            shadow_alpha: if has_shadow {
+                f32::from(style.shadow_color.a) / 255.0
+            } else {
+                0.0
+            },
+        };
+        self.renderer.batch.draw_sdf_rect(&self.renderer.gl, &spec);
+    }
+
+    fn draw_gradient(
+        &mut self,
+        rect: UiRect,
+        start: UiColor,
+        end: UiColor,
+        vertical: bool,
+        radius: f32,
+    ) {
+        let (s, e) = (to_theme_color(start), to_theme_color(end));
+        let grad = if vertical {
+            LinearGradient::top_to_bottom(s, e)
+        } else {
+            LinearGradient::left_to_right(s, e)
+        };
+        self.renderer.batch.draw_linear_gradient(
+            &self.renderer.gl,
+            to_theme_rect(rect),
+            grad,
+            radius,
+        );
+    }
+
+    fn draw_image(&mut self, rect: UiRect, cache_key: &str, radius: f32, alpha: f32) -> bool {
+        let Some(h) = self.renderer.textures.get(cache_key) else {
+            return false;
+        };
+        let a = (alpha * h.alpha).clamp(0.0, 1.0);
+        if a > 0.001 {
+            self.renderer.batch.draw_textured_quad(
+                &self.renderer.gl,
+                to_theme_rect(rect),
+                UvRect::FULL,
+                h.texture_id,
+                Color::new(1.0, 1.0, 1.0, a),
+                radius,
+            );
+        }
+        true
+    }
+
+    fn draw_text(&mut self, pos: (f32, f32), text: &str, style: TextStyle) {
+        if text.is_empty() || style.color.a == 0 {
+            return;
+        }
+        let (weight, align, color) = (
+            to_render_weight(style.weight),
+            to_render_align(style.align),
+            to_theme_color(style.color),
+        );
+        if style.max_lines > 1 {
+            let max_w = style
+                .max_width
+                .unwrap_or((LOGICAL_WIDTH - pos.0).max(64.0))
+                .max(1.0);
+            let x = match align {
+                TextAlign::Left => pos.0,
+                TextAlign::Center => pos.0 - max_w * 0.5,
+                TextAlign::Right => pos.0 - max_w,
+            };
+            let _ = self.renderer.text.draw_text_multiline(
+                &self.renderer.gl,
+                &mut self.renderer.batch,
+                text,
+                Rect::new(x, pos.1, max_w, 0.0),
+                weight,
+                style.size_px,
+                TypographyScale::TV_1080P.line_height_multiplier,
+                color,
+                align,
+                Some(style.max_lines),
+            );
+            return;
+        }
+        let fitted = match style.max_width {
+            Some(w) => {
+                self.renderer
+                    .text
+                    .truncate_single_line_ellipsis(text, weight, style.size_px, w)
+            }
+            None => text
+                .chars()
+                .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                .collect(),
+        };
+        if fitted.is_empty() {
+            return;
+        }
+        let draw_x = match align {
+            TextAlign::Left => pos.0,
+            TextAlign::Center => {
+                pos.0
+                    - self
+                        .renderer
+                        .text
+                        .measure_line(&fitted, weight, style.size_px)
+                        .width
+                        * 0.5
+            }
+            TextAlign::Right => {
+                pos.0
+                    - self
+                        .renderer
+                        .text
+                        .measure_line(&fitted, weight, style.size_px)
+                        .width
+            }
+        };
+        let _ = self.renderer.text.draw_text_line(
+            &self.renderer.gl,
+            &mut self.renderer.batch,
+            &fitted,
+            (draw_x, pos.1),
+            weight,
+            style.size_px,
+            color,
+        );
+    }
+
+    fn push_clip(&mut self, rect: UiRect) {
+        self.renderer
+            .batch
+            .push_clip_rect(&self.renderer.gl, to_theme_rect(rect));
+    }
+
+    fn pop_clip(&mut self) {
+        self.renderer.batch.pop_clip_rect(&self.renderer.gl);
+    }
+
+    fn measure_text(&self, text: &str, size_px: f32, weight: CanvasFontWeight) -> f32 {
+        self.renderer
+            .text
+            .measure_line(text, to_render_weight(weight), size_px)
+            .width
+    }
+}
+
+macro_rules! impl_top_screen_accessors {
+    ($(($ref_fn:ident, $mut_fn:ident, $variant:ident, $ty:ty)),+ $(,)?) => {
+        $(
+            pub fn $ref_fn(&self) -> Option<&$ty> {
+                match self.route_stack.last() {
+                    Some(RouteEntry::$variant { screen, .. }) => Some(screen),
+                    _ => None,
+                }
+            }
+            pub fn $mut_fn(&mut self) -> Option<&mut $ty> {
+                match self.route_stack.last_mut() {
+                    Some(RouteEntry::$variant { screen, .. }) => Some(screen),
+                    _ => None,
+                }
+            }
+        )+
+    };
+}
+
+#[derive(Debug)]
+pub struct UiApp {
+    renderer: UiRenderer,
+    settings: UserSettings,
+    session: Option<AuthSession>,
+    onboarding: OnboardingScreen,
+    home: HomeScreen,
+    route_stack: Vec<RouteEntry>,
+    cached_suggestions: Vec<String>,
+    in_flight_images: HashSet<String>,
+    outbox: VecDeque<AppAction>,
+    pointer_tracker: PointerIdleTracker,
+    render_mode: RenderMode,
+    video_rect: Option<VideoRect>,
+    pending_frame_dt: f32,
+    exit_prompt_open: bool,
+    exit_confirm_focused: bool,
+    exit_cancel_anim: f32,
+    exit_confirm_anim: f32,
+    error_toast: Option<(String, f32)>,
+}
+
+impl UiApp {
+    pub fn new(mut renderer: UiRenderer, settings: UserSettings) -> Self {
+        renderer.textures.set_max_vram_bytes(
+            &renderer.gl,
+            settings
+                .texture_cache_max_bytes
+                .min(TV_TEXTURE_VRAM_BUDGET_BYTES),
+        );
+        let mut home = HomeScreen::new();
+        home.apply_settings(&settings);
+        Self {
+            renderer,
+            settings,
+            session: None,
+            onboarding: OnboardingScreen::new(),
+            home,
+            route_stack: vec![RouteEntry::Onboarding],
+            cached_suggestions: Vec::new(),
+            in_flight_images: HashSet::with_capacity(64),
+            outbox: VecDeque::with_capacity(32),
+            pointer_tracker: PointerIdleTracker::default(),
+            render_mode: RenderMode::OpenGlFramebuffer,
+            video_rect: None,
+            pending_frame_dt: 0.0,
+            exit_prompt_open: false,
+            exit_confirm_focused: false,
+            exit_cancel_anim: 1.0,
+            exit_confirm_anim: 0.0,
+            error_toast: None,
+        }
+    }
+
+    pub fn load_with<F: FnMut(&str) -> *const std::ffi::c_void>(
+        loader: F,
+        settings: UserSettings,
+    ) -> Result<Self, GlError> {
+        let gl = GlApi::load_with(loader)?;
+        let vram = settings
+            .texture_cache_max_bytes
+            .min(TV_TEXTURE_VRAM_BUDGET_BYTES);
+        Ok(Self::new(UiRenderer::new(gl, vram)?, settings))
+    }
+
+    pub fn new_headless(settings: UserSettings) -> Result<Self, GlError> {
+        let (gl, _) = GlApi::headless_mock(GlFlavor::Gles2);
+        let vram = settings
+            .texture_cache_max_bytes
+            .min(TV_TEXTURE_VRAM_BUDGET_BYTES);
+        Ok(Self::new(UiRenderer::new(gl, vram)?, settings))
+    }
+
+    pub fn bootstrap_saved_accounts(&mut self, saved: &SavedAccountsState) {
+        let boot_actions = self.onboarding.bootstrap_from_saved(saved);
+        if let Some(session) = saved.active_session().cloned() {
+            self.push_action(AppAction::ResumeSession { session });
+        } else {
+            self.enqueue_actions(boot_actions);
+        }
+    }
+
+    pub fn active_screen(&self) -> ScreenId {
+        self.route_stack
+            .last()
+            .map_or(ScreenId::Onboarding, RouteEntry::id)
+    }
+
+    pub fn screen_stack(&self) -> Vec<ScreenId> {
+        self.route_stack.iter().map(RouteEntry::id).collect()
+    }
+
+    pub fn stack_depth(&self) -> usize {
+        self.route_stack.len()
+    }
+
+    pub const fn is_exit_prompt_open(&self) -> bool {
+        self.exit_prompt_open
+    }
+
+    pub fn is_text_input_active(&self) -> bool {
+        match self.route_stack.last() {
+            None | Some(RouteEntry::Onboarding) => self.onboarding.is_text_input_active(),
+            Some(RouteEntry::Search { screen, .. }) => screen.is_text_input_active(),
+            _ => false,
+        }
+    }
+
+    pub fn error_toast(&self) -> Option<&str> {
+        self.error_toast.as_ref().map(|(m, _)| m.as_str())
+    }
+
+    pub const fn renderer(&self) -> &UiRenderer {
+        &self.renderer
+    }
+
+    pub fn renderer_mut(&mut self) -> &mut UiRenderer {
+        &mut self.renderer
+    }
+
+    pub const fn textures(&self) -> &TextureCache {
+        &self.renderer.textures
+    }
+
+    pub fn textures_mut(&mut self) -> &mut TextureCache {
+        &mut self.renderer.textures
+    }
+
+    pub const fn settings(&self) -> &UserSettings {
+        &self.settings
+    }
+
+    pub const fn session(&self) -> Option<&AuthSession> {
+        self.session.as_ref()
+    }
+
+    pub fn set_render_mode(&mut self, mode: RenderMode) {
+        self.render_mode = mode;
+    }
+
+    pub const fn render_mode(&self) -> RenderMode {
+        self.render_mode
+    }
+
+    pub fn set_video_rect(&mut self, video_rect: Option<VideoRect>) {
+        self.video_rect = video_rect;
+    }
+
+    pub const fn onboarding(&self) -> &OnboardingScreen {
+        &self.onboarding
+    }
+
+    pub fn onboarding_mut(&mut self) -> &mut OnboardingScreen {
+        &mut self.onboarding
+    }
+
+    pub const fn home(&self) -> &HomeScreen {
+        &self.home
+    }
+
+    pub fn home_mut(&mut self) -> &mut HomeScreen {
+        &mut self.home
+    }
+
+    impl_top_screen_accessors! {
+        (active_library, active_library_mut, Library, LibraryScreen),
+        (active_detail, active_detail_mut, Detail, DetailScreen),
+        (active_search, active_search_mut, Search, SearchScreen),
+        (active_player, active_player_mut, Player, PlayerOsd),
+        (active_settings, active_settings_mut, Settings, SettingsScreen),
+    }
+
+    pub fn take_actions(&mut self) -> Vec<AppAction> {
+        self.outbox.drain(..).collect()
+    }
+
+    pub fn poll_action(&mut self) -> Option<AppAction> {
+        self.outbox.pop_front()
+    }
+
+    pub const fn pending_actions(&self) -> &VecDeque<AppAction> {
+        &self.outbox
+    }
+
+    pub fn enqueue_decoded_image(&mut self, bitmap: DecodedImageBitmap) -> bool {
+        self.in_flight_images.remove(&bitmap.cache_key);
+        let accepted = self.renderer.textures.enqueue_decoded(bitmap);
+        if !accepted {
+            self.sync_image_trackers();
+        }
+        accepted
+    }
+
+    pub fn clear_in_flight_image(&mut self, cache_key: &str) {
+        if self.in_flight_images.remove(cache_key) {
+            self.sync_image_trackers();
+        }
+    }
+
+    pub fn clear_textures(&mut self) {
+        self.renderer.textures.clear(&self.renderer.gl);
+        self.in_flight_images.clear();
+        self.sync_image_trackers();
+    }
+
+    pub fn set_settings(&mut self, settings: UserSettings) {
+        self.renderer.textures.set_max_vram_bytes(
+            &self.renderer.gl,
+            settings
+                .texture_cache_max_bytes
+                .min(TV_TEXTURE_VRAM_BUDGET_BYTES),
+        );
+        self.home.apply_settings(&settings);
+        for entry in &mut self.route_stack {
+            match entry {
+                RouteEntry::Detail { screen, .. } => screen.apply_settings(&settings),
+                RouteEntry::Search { screen, .. } => screen.apply_settings(&settings),
+                RouteEntry::Player { screen } => screen.apply_settings(&settings),
+                RouteEntry::Settings { screen } => screen.apply_settings(&settings),
+                RouteEntry::Onboarding | RouteEntry::Home { .. } | RouteEntry::Library { .. } => {}
+            }
+        }
+        self.settings = settings;
+        self.sync_image_trackers();
+    }
+
+    pub fn set_session(&mut self, session: Option<AuthSession>) {
+        self.exit_prompt_open = false;
+        self.clear_routes_stopping_player();
+        self.in_flight_images.clear();
+        self.session = session;
+        self.home.set_session(self.session.as_ref());
+        self.sync_image_trackers();
+        self.route_stack.push(if self.session.is_some() {
+            RouteEntry::Home { saved_focus: None }
+        } else {
+            RouteEntry::Onboarding
+        });
+    }
+
+    pub fn set_home_feed(&mut self, feed: HomeFeed) {
+        self.apply_event(&CoreEvent::HomeLoaded { feed });
+    }
+
+    pub fn set_favorites(&mut self, favorites: SearchResults) {
+        self.apply_event(&CoreEvent::FavoritesLoaded { favorites });
+    }
+
+    pub fn open_library(&mut self, view: LibraryView) {
+        if !view.id.is_empty()
+            && self
+                .active_library()
+                .is_some_and(|lib| lib.view().id == view.id)
+        {
+            return;
+        }
+        let mut screen = LibraryScreen::new(view);
+        screen.set_session(self.session.as_ref());
+        let actions = screen.initial_load_actions();
+        self.push_route(RouteEntry::Library {
+            screen: Box::new(screen),
+            saved_focus: None,
+        });
+        self.enqueue_actions(actions);
+    }
+
+    pub fn open_detail(&mut self, item_id: impl Into<String>) {
+        let id = item_id.into();
+        self.push_detail_screen(&id);
+        self.push_action(AppAction::OpenItemDetail { item_id: id });
+    }
+
+    pub fn open_detail_bundle(&mut self, bundle: ItemDetailBundle) {
+        if !bundle.item.id.is_empty() {
+            if let Some(existing) = self.active_detail_mut() {
+                if existing.item_id() == bundle.item.id || existing.item_id().is_empty() {
+                    let actions = existing.apply_event(&CoreEvent::ItemDetailLoaded {
+                        detail: Box::new(bundle),
+                    });
+                    self.enqueue_actions(actions);
+                    return;
+                }
+            }
+        }
+        let mut screen = DetailScreen::from_bundle(bundle);
+        screen.set_session(self.session.as_ref());
+        screen.apply_settings(&self.settings);
+        self.push_route(RouteEntry::Detail {
+            screen: Box::new(screen),
+            saved_focus: None,
+        });
+    }
+
+    pub fn open_search(&mut self) {
+        if self.active_screen() == ScreenId::Search {
+            return;
+        }
+        let mut screen = SearchScreen::new();
+        screen.set_session(self.session.as_ref());
+        screen.apply_settings(&self.settings);
+        if !self.cached_suggestions.is_empty() {
+            screen.set_suggestions(self.cached_suggestions.clone());
+        }
+        self.push_route(RouteEntry::Search {
+            screen: Box::new(screen),
+            saved_focus: None,
+        });
+    }
+
+    pub fn open_settings_at(&mut self, focus_row: Option<SettingsRowId>) {
+        if let Some(existing) = self.active_settings_mut() {
+            if let Some(row) = focus_row {
+                existing.focus_row(row);
+            }
+            return;
+        }
+        let mut screen = SettingsScreen::with_settings(self.settings.clone());
+        screen.set_session(self.session.as_ref());
+        if let Some(row) = focus_row {
+            screen.focus_row(row);
+        }
+        self.push_route(RouteEntry::Settings {
+            screen: Box::new(screen),
+        });
+    }
+
+    pub fn open_settings(&mut self) {
+        self.open_settings_at(None);
+    }
+
+    /// Trims resident UI textures to `PLAYBACK_TEXTURE_FLOOR_BYTES` before starting video decode.
+    pub fn open_player(
+        &mut self,
+        plan: PlaybackPlan,
+        external_subtitles: Option<SubtitleTrackData>,
+    ) {
+        let _ = self
+            .renderer
+            .textures
+            .trim_to_bytes(&self.renderer.gl, PLAYBACK_TEXTURE_FLOOR_BYTES);
+        self.sync_image_trackers();
+        let settings_copy = self.settings.clone();
+        if let Some(existing) = self.active_player_mut() {
+            existing.apply_settings(&settings_copy);
+            existing.set_plan(plan, external_subtitles);
+            return;
+        }
+        let osd = PlayerOsd::from_plan(plan, external_subtitles, &settings_copy);
+        self.push_route(RouteEntry::Player {
+            screen: Box::new(osd),
+        });
+    }
+
+    pub fn navigate_back(&mut self) -> bool {
+        self.pop_route_internal(true)
+    }
+
+    pub fn apply_event(&mut self, event: &CoreEvent) {
+        match event {
+            CoreEvent::ImageDecoded { bitmap } => {
+                let _ = self.enqueue_decoded_image(bitmap.clone());
+            }
+            CoreEvent::ServersDiscovered { .. }
+            | CoreEvent::ServerConnected { .. }
+            | CoreEvent::PublicUsersLoaded { .. }
+            | CoreEvent::QuickConnectUpdated { .. } => {
+                let actions = self.onboarding.apply_event(event);
+                self.enqueue_actions(actions);
+            }
+            CoreEvent::Authenticated { session } => {
+                let actions = self.onboarding.apply_event(event);
+                self.set_session(Some(session.clone()));
+                self.enqueue_actions(actions);
+                self.push_action(AppAction::LoadHome);
+            }
+            CoreEvent::SignedOut => self.reset_to_onboarding(self.account_exit_step()),
+            CoreEvent::HomeLoaded { feed } => {
+                self.refresh_cached_suggestions(feed);
+                let mut actions = self.home.apply_event(event);
+                actions.extend(self.broadcast_to_routes(event));
+                self.enqueue_actions(actions);
+            }
+            CoreEvent::FavoritesLoaded { .. } => {
+                let actions = self.home.apply_event(event);
+                self.enqueue_actions(actions);
+            }
+            CoreEvent::ItemDetailLoaded { detail } => {
+                let (mut matched, mut actions) = (false, Vec::new());
+                for entry in &mut self.route_stack {
+                    if let RouteEntry::Detail { screen, .. } = entry {
+                        if screen.item_id() == detail.item.id || screen.item_id().is_empty() {
+                            actions.extend(screen.apply_event(event));
+                            matched = true;
+                        }
+                    }
+                }
+                if !matched && self.session.is_some() && !self.has_player_route() {
+                    self.open_detail_bundle((**detail).clone());
+                    if let Some(screen) = self.active_detail_mut() {
+                        actions.extend(screen.tick(0.0));
+                    }
+                }
+                self.enqueue_actions(actions);
+            }
+            CoreEvent::PlaybackPlanReady {
+                plan,
+                external_subtitles,
+            } => {
+                self.open_player((**plan).clone(), external_subtitles.clone());
+            }
+            CoreEvent::LibraryPageLoaded { .. }
+            | CoreEvent::SeasonsLoaded { .. }
+            | CoreEvent::SeasonEpisodesLoaded { .. }
+            | CoreEvent::SearchResultsLoaded { .. }
+            | CoreEvent::ExternalSubtitlesLoaded { .. } => {
+                let actions = self.broadcast_to_routes(event);
+                self.enqueue_actions(actions);
+            }
+            CoreEvent::ItemUserDataUpdated { .. } => {
+                let mut actions = self.home.apply_event(event);
+                actions.extend(self.broadcast_to_routes(event));
+                self.enqueue_actions(actions);
+            }
+            CoreEvent::Error { context, message } => {
+                log::warn!("ui core error ({context}): {message}");
+                self.in_flight_images.clear();
+                self.sync_image_trackers();
+                if self.active_screen() == ScreenId::Onboarding {
+                    let actions = self.onboarding.apply_event(event);
+                    self.enqueue_actions(actions);
+                } else {
+                    let mut actions = self.home.apply_event(event);
+                    actions.extend(self.broadcast_to_routes(event));
+                    self.enqueue_actions(actions);
+                    self.error_toast = Some((message.clone(), ERROR_TOAST_DURATION_SEC));
+                    if self.active_player().is_some_and(|osd| osd.plan().is_none()) {
+                        let _ = self.navigate_back();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn apply_player_event(&mut self, event: &PlayerEvent) {
+        let ended = matches!(event, PlayerEvent::EndOfStream);
+        let failure = match event {
+            PlayerEvent::DecodeError {
+                message,
+                recoverable,
+            } => Some((message.clone(), *recoverable)),
+            PlayerEvent::Error { message } => Some((message.clone(), false)),
+            _ => None,
+        };
+        if let Some((ref message, _)) = failure {
+            log::warn!("video player error: {message}");
+            self.error_toast = Some((message.clone(), ERROR_TOAST_DURATION_SEC));
+        }
+
+        let can_av1_fallback = self
+            .active_player()
+            .and_then(PlayerOsd::plan)
+            .is_some_and(|plan| plan.allow_av1_fallback);
+
+        if let Some(player) = self.active_player_mut() {
+            let actions = player.apply_player_event(event);
+            if matches!(failure, Some((_, true))) && can_av1_fallback {
+                player.set_buffering(true);
+            }
+            self.enqueue_actions(actions);
+        } else if ended {
+            self.push_action(AppAction::PlaybackEnded);
+        } else if let Some((message, _)) = failure.clone() {
+            self.push_action(AppAction::PlaybackFailed { message });
+        }
+
+        if ended && self.active_screen() == ScreenId::Player {
+            let _ = self.pop_route_internal(false);
+        } else if let Some((_, recoverable)) = failure {
+            if (!recoverable || !can_av1_fallback) && self.active_screen() == ScreenId::Player {
+                let _ = self.pop_route_internal(false);
+            }
+        }
+    }
+
+    pub fn handle_input(&mut self, event: InputEvent) {
+        self.dispatch_input(&event);
+    }
+
+    pub fn dispatch_input(&mut self, event: &InputEvent) {
+        if matches!(event, InputEvent::QuitRequested) {
+            self.push_action(AppAction::ExitApp);
+            return;
+        }
+        let normalized_back;
+        let ev = if matches!(
+            event,
+            InputEvent::PointerDown {
+                button: PointerButton::Back,
+                ..
+            }
+        ) {
+            normalized_back = InputEvent::KeyDown {
+                key: KeyCode::Back,
+                repeat: false,
+            };
+            &normalized_back
+        } else {
+            event
+        };
+        match ev {
+            InputEvent::KeyDown { key, .. } => self.pointer_tracker.on_key_down(*key),
+            InputEvent::PointerMove { x, y, .. } => {
+                let _ = self.pointer_tracker.on_pointer_move(*x, *y);
+            }
+            InputEvent::PointerDown { .. } | InputEvent::PointerWheel { .. } => {
+                self.pointer_tracker.record_activity();
+            }
+            InputEvent::PointerHidden => {
+                self.pointer_tracker.set_idle();
+                return;
+            }
+            InputEvent::AppVisibilityChanged { visible } => {
+                if !visible {
+                    self.pointer_tracker.set_idle();
+                    if let Some(player) = self.active_player_mut() {
+                        if player.plan().is_some() && !player.is_paused() {
+                            let _ = player.apply_player_event(&PlayerEvent::Paused);
+                            self.push_action(AppAction::Pause);
+                        }
+                    }
+                }
+                return;
+            }
+            InputEvent::WindowResized { .. }
+            | InputEvent::FocusChanged { .. }
+            | InputEvent::KeyUp { .. }
+            | InputEvent::PointerUp { .. } => return,
+            _ => {}
+        }
+        if self.exit_prompt_open {
+            self.handle_exit_prompt_input(ev);
+            return;
+        }
+
+        let (actions, sig) = match self.route_stack.last_mut() {
+            None | Some(RouteEntry::Onboarding) => (self.onboarding.handle_input(ev), None),
+            Some(RouteEntry::Home { .. }) => {
+                let r = self.home.handle_input(ev);
+                (r.actions, r.signal.map(RouterSignal::from))
+            }
+            Some(RouteEntry::Library { screen, .. }) => {
+                let r = screen.handle_input(ev);
+                (r.actions, r.signal.map(RouterSignal::from))
+            }
+            Some(RouteEntry::Search { screen, .. }) => {
+                let r = screen.handle_input(ev);
+                (r.actions, r.signal.map(RouterSignal::from))
+            }
+            Some(RouteEntry::Detail { screen, .. }) => {
+                let r = screen.handle_input(ev);
+                (r.actions, r.signal.map(RouterSignal::from))
+            }
+            Some(RouteEntry::Player { screen }) => {
+                let r = screen.handle_input(ev);
+                (r.actions, r.signal.map(RouterSignal::from))
+            }
+            Some(RouteEntry::Settings { screen }) => {
+                let r = screen.handle_input(ev);
+                (r.actions, r.signal.map(RouterSignal::from))
+            }
+        };
+        let already_emitted_stop = actions.iter().any(|a| {
+            matches!(
+                a,
+                AppAction::StopPlayback { .. }
+                    | AppAction::PlaybackEnded
+                    | AppAction::PlaybackFailed { .. }
+            )
+        });
+        self.process_screen_actions(actions);
+        if let Some(router_sig) = sig {
+            self.apply_router_signal(router_sig, !already_emitted_stop);
+        }
+    }
+
+    pub fn tick(&mut self, dt_sec: f32) {
+        let dt = dt_sec.max(0.0);
+        self.pending_frame_dt += dt;
+        let _ = self.pointer_tracker.tick(dt);
+        self.sync_image_trackers();
+        if let Some((_, rem)) = &mut self.error_toast {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                self.error_toast = None;
+            }
+        }
+        if self.exit_prompt_open {
+            self.exit_cancel_anim =
+                step_focus_progress(self.exit_cancel_anim, !self.exit_confirm_focused, dt);
+            self.exit_confirm_anim =
+                step_focus_progress(self.exit_confirm_anim, self.exit_confirm_focused, dt);
+        }
+        let actions = match self.route_stack.last_mut() {
+            None | Some(RouteEntry::Onboarding) => self.onboarding.tick(dt),
+            Some(RouteEntry::Home { .. }) => self.home.tick(dt),
+            Some(RouteEntry::Library { screen, .. }) => screen.tick(dt),
+            Some(RouteEntry::Search { screen, .. }) => screen.tick(dt),
+            Some(RouteEntry::Detail { screen, .. }) => screen.tick(dt),
+            Some(RouteEntry::Player { screen }) => screen.tick(dt),
+            Some(RouteEntry::Settings { screen }) => screen.tick(dt),
+        };
+        self.process_screen_actions(actions);
+    }
+
+    pub fn render_to_canvas(&self, canvas: &mut dyn ScreenCanvas) {
+        Self::paint_active_layer(
+            &self.route_stack,
+            &self.onboarding,
+            &self.home,
+            self.exit_prompt_open,
+            self.exit_cancel_anim,
+            self.exit_confirm_anim,
+            self.error_toast.as_ref(),
+            canvas,
+        );
+    }
+
+    /// Renders a frame at physical `(width, height)`, preserving `RGBA(0, 0, 0, 0)` punch-through during playback.
+    pub fn render(&mut self, width: u32, height: u32) -> FrameStats {
+        let config = match self.active_player() {
+            Some(osd) => osd.frame_config(width, height, self.render_mode, self.video_rect),
+            None => FrameConfig {
+                logical_width: LOGICAL_WIDTH,
+                logical_height: LOGICAL_HEIGHT,
+                physical_width: width.max(1),
+                physical_height: height.max(1),
+                render_mode: self.render_mode,
+                video_active: false,
+                video_rect: None,
+                preserve_fbo_video: false,
+            },
+        };
+        self.render_with_config(config)
+    }
+
+    pub fn render_with_config(&mut self, config: FrameConfig) -> FrameStats {
+        let dt = std::mem::take(&mut self.pending_frame_dt);
+        let _ = self.renderer.begin_frame(config, dt);
+        {
+            let mut canvas = GlScreenCanvas::new(&mut self.renderer);
+            Self::paint_active_layer(
+                &self.route_stack,
+                &self.onboarding,
+                &self.home,
+                self.exit_prompt_open,
+                self.exit_cancel_anim,
+                self.exit_confirm_anim,
+                self.error_toast.as_ref(),
+                &mut canvas,
+            );
+        }
+        self.renderer.end_frame()
+    }
+
+    pub fn destroy(&mut self) {
+        self.renderer.destroy();
+    }
+
+    fn broadcast_to_routes(&mut self, event: &CoreEvent) -> Vec<AppAction> {
+        let mut actions = Vec::new();
+        for entry in &mut self.route_stack {
+            match entry {
+                RouteEntry::Library { screen, .. } => actions.extend(screen.apply_event(event)),
+                RouteEntry::Detail { screen, .. } => actions.extend(screen.apply_event(event)),
+                RouteEntry::Search { screen, .. } => actions.extend(screen.apply_event(event)),
+                RouteEntry::Player { screen } => actions.extend(screen.apply_event(event)),
+                RouteEntry::Settings { screen } => actions.extend(screen.apply_event(event)),
+                RouteEntry::Onboarding | RouteEntry::Home { .. } => {}
+            }
+        }
+        actions
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_active_layer(
+        route_stack: &[RouteEntry],
+        onboarding: &OnboardingScreen,
+        home: &HomeScreen,
+        exit_open: bool,
+        cancel_anim: f32,
+        confirm_anim: f32,
+        toast: Option<&(String, f32)>,
+        canvas: &mut dyn ScreenCanvas,
+    ) {
+        let top_id = route_stack
+            .last()
+            .map_or(ScreenId::Onboarding, RouteEntry::id);
+        match route_stack.last() {
+            None | Some(RouteEntry::Onboarding) => onboarding.render(canvas),
+            Some(RouteEntry::Home { .. }) => home.render(canvas),
+            Some(RouteEntry::Library { screen, .. }) => screen.render(canvas),
+            Some(RouteEntry::Search { screen, .. }) => screen.render(canvas),
+            Some(RouteEntry::Detail { screen, .. }) => screen.render(canvas),
+            Some(RouteEntry::Player { screen }) => screen.render(canvas),
+            Some(RouteEntry::Settings { screen }) => screen.render(canvas),
+        }
+        if exit_open {
+            Self::render_exit_prompt(canvas, cancel_anim, confirm_anim);
+        }
+        if top_id != ScreenId::Onboarding {
+            if let Some((msg, rem)) = toast {
+                Self::render_error_toast(canvas, msg, *rem);
+            }
+        }
+    }
+
+    fn apply_router_signal(&mut self, sig: RouterSignal, stop_player_on_back: bool) {
+        match sig {
+            RouterSignal::Back => {
+                let _ = self.pop_route_internal(stop_player_on_back);
+            }
+            RouterSignal::Home { favorites } => self.jump_to_home(favorites),
+            RouterSignal::Search => self.open_search(),
+            RouterSignal::Settings { focus_row } => self.open_settings_at(focus_row),
+            RouterSignal::ExitPrompt => {
+                self.exit_prompt_open = true;
+                self.exit_confirm_focused = false;
+                self.exit_cancel_anim = 1.0;
+                self.exit_confirm_anim = 0.0;
+            }
+        }
+    }
+
+    fn has_player_route(&self) -> bool {
+        self.route_stack
+            .iter()
+            .any(|e| matches!(e, RouteEntry::Player { .. }))
+    }
+
+    fn clear_routes_stopping_player(&mut self) {
+        let mut stop_positions = Vec::new();
+        for entry in self.route_stack.drain(..) {
+            if let RouteEntry::Player { screen } = entry {
+                stop_positions.push(screen.position_ms());
+            }
+        }
+        for position_ms in stop_positions {
+            self.push_action(AppAction::StopPlayback { position_ms });
+        }
+    }
+
+    fn pop_route_internal(&mut self, stop_player: bool) -> bool {
+        if self.route_stack.len() <= 1 {
+            return false;
+        }
+        if let Some(RouteEntry::Player { screen }) = self.route_stack.pop() {
+            if stop_player {
+                self.push_action(AppAction::StopPlayback {
+                    position_ms: screen.position_ms(),
+                });
+            }
+        }
+        self.restore_top_snapshot();
+        self.sync_image_trackers();
+        true
+    }
+
+    fn sync_image_trackers(&mut self) {
+        let textures = &self.renderer.textures;
+        let in_flight = &self.in_flight_images;
+        let outbox = &self.outbox;
+        let mut keep = |key: &str| -> bool {
+            textures.contains_or_pending(key)
+                || in_flight.contains(key)
+                || outbox.iter().any(
+                    |a| matches!(a, AppAction::RequestImage { cache_key, .. } if cache_key == key),
+                )
+        };
+        self.onboarding.sync_resident_images(&mut keep);
+        self.home.sync_resident_images(&mut keep);
+        for entry in &mut self.route_stack {
+            match entry {
+                RouteEntry::Library { screen, .. } => screen.sync_resident_images(&mut keep),
+                RouteEntry::Detail { screen, .. } => screen.sync_resident_images(&mut keep),
+                RouteEntry::Search { screen, .. } => screen.sync_resident_images(&mut keep),
+                RouteEntry::Settings { screen } => screen.sync_resident_images(&mut keep),
+                RouteEntry::Onboarding | RouteEntry::Home { .. } | RouteEntry::Player { .. } => {}
+            }
+        }
+    }
+
+    fn account_exit_step(&self) -> OnboardingStep {
+        if self.onboarding.active_server().is_some() {
+            OnboardingStep::PublicUsers
+        } else {
+            OnboardingStep::ServerSelect
+        }
+    }
+
+    fn save_top_snapshot(&mut self) {
+        match self.route_stack.last_mut() {
+            Some(RouteEntry::Home { saved_focus }) => {
+                *saved_focus = Some(self.home.capture_snapshot())
+            }
+            Some(RouteEntry::Library {
+                screen,
+                saved_focus,
+            }) => *saved_focus = Some(screen.capture_snapshot()),
+            Some(RouteEntry::Search {
+                screen,
+                saved_focus,
+            }) => *saved_focus = Some(screen.capture_snapshot()),
+            Some(RouteEntry::Detail {
+                screen,
+                saved_focus,
+            }) => *saved_focus = Some(screen.capture_snapshot()),
+            None
+            | Some(
+                RouteEntry::Onboarding | RouteEntry::Player { .. } | RouteEntry::Settings { .. },
+            ) => {}
+        }
+    }
+
+    fn restore_top_snapshot(&mut self) {
+        match self.route_stack.last_mut() {
+            Some(RouteEntry::Home { saved_focus }) => {
+                if let Some(s) = saved_focus.take() {
+                    self.home.restore_snapshot(&s);
+                }
+            }
+            Some(RouteEntry::Library {
+                screen,
+                saved_focus,
+            }) => {
+                if let Some(s) = saved_focus.take() {
+                    screen.restore_snapshot(&s);
+                }
+            }
+            Some(RouteEntry::Search {
+                screen,
+                saved_focus,
+            }) => {
+                if let Some(s) = saved_focus.take() {
+                    screen.restore_snapshot(&s);
+                }
+            }
+            Some(RouteEntry::Detail {
+                screen,
+                saved_focus,
+            }) => {
+                if let Some(s) = saved_focus.take() {
+                    screen.restore_snapshot(&s);
+                }
+            }
+            None
+            | Some(
+                RouteEntry::Onboarding | RouteEntry::Player { .. } | RouteEntry::Settings { .. },
+            ) => {}
+        }
+    }
+
+    fn push_route(&mut self, next: RouteEntry) {
+        self.exit_prompt_open = false;
+        self.save_top_snapshot();
+
+        if self.route_stack.len() > 1 {
+            let mut stop_positions = Vec::new();
+            let mut idx = 1;
+            while idx < self.route_stack.len() {
+                let is_dup = match (&self.route_stack[idx], &next) {
+                    (RouteEntry::Search { .. }, RouteEntry::Search { .. }) => true,
+                    (RouteEntry::Settings { .. }, RouteEntry::Settings { .. }) => true,
+                    (
+                        RouteEntry::Library { screen: a, .. },
+                        RouteEntry::Library { screen: b, .. },
+                    ) => !b.view().id.is_empty() && a.view().id == b.view().id,
+                    (
+                        RouteEntry::Detail { screen: a, .. },
+                        RouteEntry::Detail { screen: b, .. },
+                    ) => !b.item_id().is_empty() && a.item_id() == b.item_id(),
+                    (RouteEntry::Player { .. }, RouteEntry::Player { .. }) => true,
+                    _ => false,
+                };
+                if is_dup {
+                    if let RouteEntry::Player { screen } = self.route_stack.remove(idx) {
+                        stop_positions.push(screen.position_ms());
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            for position_ms in stop_positions {
+                self.push_action(AppAction::StopPlayback { position_ms });
+            }
+        }
+
+        while self.route_stack.len() >= MAX_ROUTE_STACK_DEPTH && self.route_stack.len() > 1 {
+            let drop_idx = self
+                .route_stack
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, e)| !matches!(e, RouteEntry::Player { .. }))
+                .map_or(1, |(i, _)| i);
+            if let RouteEntry::Player { screen } = self.route_stack.remove(drop_idx) {
+                self.push_action(AppAction::StopPlayback {
+                    position_ms: screen.position_ms(),
+                });
+            }
+        }
+
+        self.route_stack.push(next);
+    }
+
+    fn push_detail_screen(&mut self, item_id: &str) {
+        if !item_id.is_empty() {
+            if let Some(existing) = self.active_detail_mut() {
+                if existing.item_id() == item_id {
+                    return;
+                }
+            }
+        }
+        let mut screen = DetailScreen::new(item_id);
+        screen.set_session(self.session.as_ref());
+        screen.apply_settings(&self.settings);
+        self.push_route(RouteEntry::Detail {
+            screen: Box::new(screen),
+            saved_focus: None,
+        });
+    }
+
+    fn push_placeholder_player(&mut self) {
+        let _ = self
+            .renderer
+            .textures
+            .trim_to_bytes(&self.renderer.gl, PLAYBACK_TEXTURE_FLOOR_BYTES);
+        self.sync_image_trackers();
+        if let Some(existing) = self.active_player_mut() {
+            existing.set_buffering(true);
+            return;
+        }
+        let mut osd = PlayerOsd::new();
+        osd.set_buffering(true);
+        osd.apply_settings(&self.settings);
+        self.push_route(RouteEntry::Player {
+            screen: Box::new(osd),
+        });
+    }
+
+    fn jump_to_home(&mut self, favorites_tab: bool) {
+        self.exit_prompt_open = false;
+        self.clear_routes_stopping_player();
+        self.route_stack
+            .push(RouteEntry::Home { saved_focus: None });
+        let active_tab = if favorites_tab {
+            HeaderTabId::Favorites
+        } else {
+            HeaderTabId::Home
+        };
+        self.home.restore_snapshot(&HomeFocusSnapshot {
+            in_header: false,
+            active_tab,
+            shelf_index: 0,
+            shelf_positions: Vec::new(),
+            scroll_y: 0.0,
+        });
+        self.sync_image_trackers();
+        if favorites_tab {
+            self.push_action(AppAction::LoadFavorites);
+        }
+    }
+
+    fn reset_to_onboarding(&mut self, step: OnboardingStep) {
+        self.exit_prompt_open = false;
+        self.clear_routes_stopping_player();
+        self.in_flight_images.clear();
+        self.session = None;
+        self.home.set_session(None);
+        self.sync_image_trackers();
+        self.route_stack.push(RouteEntry::Onboarding);
+        self.onboarding.set_step(step);
+    }
+
+    fn process_screen_actions(&mut self, actions: Vec<AppAction>) {
+        for action in actions {
+            match &action {
+                AppAction::OpenLibrary { view } => {
+                    let v = view.clone();
+                    self.push_action(action);
+                    self.open_library(v);
+                }
+                AppAction::OpenItemDetail { item_id } => {
+                    let id = item_id.clone();
+                    self.push_detail_screen(&id);
+                    self.push_action(action);
+                }
+                AppAction::StartPlayback { .. } => {
+                    self.push_placeholder_player();
+                    self.push_action(action);
+                }
+                AppAction::SaveSettings { settings } => {
+                    self.set_settings(settings.clone());
+                    self.push_action(action);
+                }
+                AppAction::SwitchUser => {
+                    let step = self.account_exit_step();
+                    self.reset_to_onboarding(step);
+                    self.push_action(action);
+                    if let Some(srv) = self.onboarding.active_server() {
+                        if self.onboarding.public_users().is_empty() {
+                            self.push_action(AppAction::LoadPublicUsers {
+                                server_url: srv.base_url.clone(),
+                            });
+                        }
+                    }
+                }
+                AppAction::SwitchServer => {
+                    self.reset_to_onboarding(OnboardingStep::ServerSelect);
+                    self.push_action(action);
+                }
+                AppAction::SignOut => {
+                    let step = self.account_exit_step();
+                    self.reset_to_onboarding(step);
+                    self.push_action(action);
+                }
+                _ => self.push_action(action),
+            }
+        }
+    }
+
+    fn enqueue_actions(&mut self, actions: Vec<AppAction>) {
+        for action in actions {
+            self.push_action(action);
+        }
+    }
+
+    fn push_action(&mut self, action: AppAction) {
+        if let AppAction::RequestImage { ref cache_key, .. } = action {
+            let duplicate = self.renderer.textures.contains_or_pending(cache_key)
+                || self.in_flight_images.contains(cache_key)
+                || self.outbox.iter().any(
+                    |a| matches!(a, AppAction::RequestImage { cache_key: k, .. } if k == cache_key),
+                );
+            if duplicate {
+                return;
+            }
+            if self.in_flight_images.len() >= 512 {
+                self.in_flight_images.clear();
+            }
+            self.in_flight_images.insert(cache_key.clone());
+        }
+        self.outbox.push_back(action);
+    }
+
+    fn refresh_cached_suggestions(&mut self, feed: &HomeFeed) {
+        let mut names = Vec::with_capacity(6);
+        for item in feed
+            .resume
+            .iter()
+            .chain(feed.next_up.iter())
+            .chain(feed.latest_rows.iter().flat_map(|r| r.items.iter()))
+        {
+            let label = item
+                .series_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&item.name);
+            let label_lower = label.to_lowercase();
+            if !label.is_empty()
+                && !names
+                    .iter()
+                    .any(|s: &String| s.to_lowercase() == label_lower)
+            {
+                names.push(label.to_string());
+                if names.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        if !names.is_empty() {
+            self.cached_suggestions = names;
+        }
+    }
+
+    fn exit_prompt_rects() -> (UiRect, UiRect, UiRect) {
+        let dialog = UiRect::new((LOGICAL_WIDTH - 580.0) * 0.5, 400.0, 580.0, 260.0);
+        (
+            dialog,
+            UiRect::new(dialog.x + 70.0, dialog.y + 174.0, 200.0, 52.0),
+            UiRect::new(dialog.x + 310.0, dialog.y + 174.0, 200.0, 52.0),
+        )
+    }
+
+    fn handle_exit_prompt_input(&mut self, event: &InputEvent) {
+        let (dialog, cancel_btn, exit_btn) = Self::exit_prompt_rects();
+        match event {
+            InputEvent::KeyDown { key, .. } => match key {
+                KeyCode::Back => self.exit_prompt_open = false,
+                KeyCode::Left => self.exit_confirm_focused = false,
+                KeyCode::Right => self.exit_confirm_focused = true,
+                KeyCode::Ok => {
+                    self.exit_prompt_open = false;
+                    if self.exit_confirm_focused {
+                        self.push_action(AppAction::ExitApp);
+                    }
+                }
+                _ => {}
+            },
+            InputEvent::PointerMove { x, y, .. } => {
+                if cancel_btn.contains(*x, *y) {
+                    self.exit_confirm_focused = false;
+                } else if exit_btn.contains(*x, *y) {
+                    self.exit_confirm_focused = true;
+                }
+            }
+            InputEvent::PointerDown {
+                x,
+                y,
+                button: PointerButton::Primary,
+            } => {
+                if cancel_btn.contains(*x, *y) || !dialog.contains(*x, *y) {
+                    self.exit_prompt_open = false;
+                } else if exit_btn.contains(*x, *y) {
+                    self.exit_prompt_open = false;
+                    self.push_action(AppAction::ExitApp);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_exit_prompt(canvas: &mut dyn ScreenCanvas, cancel_anim: f32, confirm_anim: f32) {
+        let (dialog, cancel_btn, exit_btn) = Self::exit_prompt_rects();
+        canvas.draw_quad(
+            UiRect::new(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT),
+            QuadStyle::solid(UiColor::rgba(16, 16, 16, 204), 0.0),
+        );
+        canvas.draw_quad(
+            dialog,
+            QuadStyle::solid(TvColors::BG_PAPER, 12.0)
+                .with_border(1.5, TvColors::DIVIDER)
+                .with_shadow(18.0, TvColors::CARD_SHADOW),
+        );
+        let (cx, _) = dialog.center();
+        canvas.draw_text(
+            (cx, dialog.y + 38.0),
+            "Exit Beroe?",
+            TextStyle::new(28.0, TvColors::TEXT_PRIMARY, CanvasFontWeight::Bold)
+                .with_align(CanvasTextAlign::Center),
+        );
+        canvas.draw_text(
+            (cx, dialog.y + 92.0),
+            "Close Beroe and return to the TV Home screen?",
+            TextStyle::new(18.0, TvColors::TEXT_SECONDARY, CanvasFontWeight::Regular)
+                .with_align(CanvasTextAlign::Center)
+                .with_max_width(dialog.w - 64.0),
+        );
+        paint_tv_button(canvas, cancel_btn, "Cancel", cancel_anim, false, 8.0);
+        paint_tv_button(canvas, exit_btn, "Exit", confirm_anim, true, 8.0);
+    }
+
+    fn render_error_toast(canvas: &mut dyn ScreenCanvas, message: &str, remaining_sec: f32) {
+        let fade = (remaining_sec / 0.35).clamp(0.0, 1.0);
+        if fade <= 0.01 {
+            return;
+        }
+        let rect = UiRect::new(64.0, LOGICAL_HEIGHT - 96.0, 760.0, 56.0);
+        canvas.draw_quad(
+            rect,
+            QuadStyle::solid(TvColors::BG_PAPER.scale_alpha(0.96 * fade), 8.0)
+                .with_border(1.5, TvColors::ERROR_MAIN.scale_alpha(fade))
+                .with_shadow(10.0, TvColors::CARD_SHADOW.scale_alpha(fade)),
+        );
+        canvas.draw_quad(
+            UiRect::new(rect.x, rect.y, 6.0, rect.h),
+            QuadStyle::solid(TvColors::ERROR_MAIN.scale_alpha(fade), 4.0),
+        );
+        canvas.draw_text(
+            (rect.x + 22.0, rect.y + 16.0),
+            message,
+            TextStyle::new(
+                17.5,
+                TvColors::TEXT_PRIMARY.scale_alpha(fade),
+                CanvasFontWeight::Medium,
+            )
+            .with_max_width(rect.w - 36.0),
+        );
+    }
+}

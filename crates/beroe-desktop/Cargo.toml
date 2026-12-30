@@ -1,0 +1,25 @@
+[package]
+name = "beroe-desktop"
+description = "Desktop application shell (Linux, Windows, macOS) with SDL2 OpenGL and libmpv FBO backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "beroe_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "beroe"
+path = "src/main.rs"
+
+[dependencies]
+dirs = "5.0"
+beroe-backend = { workspace = true }
+beroe-core = { workspace = true }
+beroe-models = { workspace = true }
+beroe-ui = { workspace = true }
+libloading = "0.8"
+sdl2 = "0.37"

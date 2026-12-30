@@ -1,0 +1,26 @@
+{
+  "id": "org.beroe.app",
+  "version": "0.1.0",
+  "vendor": "Beroe Contributors",
+  "type": "native",
+  "main": "bin/beroe-webos",
+  "title": "Beroe",
+  "appDescription": "Unofficial native Jellyfin client for LG webOS",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "splashBackground": "splash.png",
+  "bgColor": "#101010",
+  "iconColor": "#00a4dc",
+  "resolution": "1920x1080",
+  "transparent": true,
+  "nativeLifeCycleInterfaceVersion": 2,
+  "handlesRelaunch": true,
+  "noSplashOnLaunch": false,
+  "supportTouchMode": "full",
+  "useAllMouseButtons": true,
+  "disableBackHistoryAPI": true,
+  "requiredACG": [
+    "application.launcher",
+    "media.operation"
+  ]
+}

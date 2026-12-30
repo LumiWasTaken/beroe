@@ -1,0 +1,21 @@
+[package]
+name = "beroe-core"
+description = "Jellyfin protocol client, LAN discovery, QuickConnect auth, playback negotiation, and LRU cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "beroe_core"
+path = "src/lib.rs"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+beroe-backend = { workspace = true }
+beroe-models = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
+uuid = { version = "1.11", default-features = false, features = ["v4", "std"] }

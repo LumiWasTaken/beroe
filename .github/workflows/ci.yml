@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: MPL-2.0
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  desktop-linux:
+    name: Desktop (Linux x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install SDL2 and OpenGL headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libsdl2-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libgles2-mesa-dev \
+            libwayland-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace and run unit tests
+        run: |
+          cargo check --workspace --all-targets
+          cargo test --workspace
+
+      - name: Build beroe release
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=/home/runner/.cargo=/cargo
+        run: |
+          cargo build --release -p beroe-desktop
+          mkdir -p dist/linux
+          cp target/release/beroe LICENSE THIRD_PARTY_NOTICES.txt dist/linux/
+          tar -C dist/linux -czf dist/beroe-linux-x86_64.tar.gz beroe LICENSE THIRD_PARTY_NOTICES.txt
+
+      - name: Upload Linux binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: beroe-linux-x86_64
+          path: dist/beroe-linux-x86_64.tar.gz
+
+  desktop-windows:
+    name: Desktop (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install SDL2 VC development libraries
+        shell: pwsh
+        run: |
+          $sdlVer = "2.30.11"
+          $zipUrl = "https://github.com/libsdl-org/SDL/releases/download/release-$sdlVer/SDL2-devel-$sdlVer-VC.zip"
+          $sdlRoot = "$env:RUNNER_TEMP\sdl2"
+          Invoke-WebRequest -Uri $zipUrl -OutFile "$env:RUNNER_TEMP\sdl2.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\sdl2.zip" -DestinationPath $sdlRoot -Force
+          $libDir = "$sdlRoot\SDL2-$sdlVer\lib\x64"
+          $incDir = "$sdlRoot\SDL2-$sdlVer\include"
+          echo "LIB=$libDir;$env:LIB" >> $env:GITHUB_ENV
+          echo "INCLUDE=$incDir;$env:INCLUDE" >> $env:GITHUB_ENV
+          echo "SDL2_DLL_PATH=$libDir\SDL2.dll" >> $env:GITHUB_ENV
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests and build beroe
+        shell: pwsh
+        run: |
+          cargo test --workspace
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:GITHUB_WORKSPACE=/src"
+          cargo build --release -p beroe-desktop
+          New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
+          Copy-Item target/release/beroe.exe dist/windows/
+          Copy-Item "$env:SDL2_DLL_PATH" dist/windows/
+          Copy-Item LICENSE dist/windows/
+          Copy-Item THIRD_PARTY_NOTICES.txt dist/windows/
+          Compress-Archive -Path dist/windows/* -DestinationPath dist/beroe-windows-x86_64.zip -Force
+
+      - name: Upload Windows bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: beroe-windows-x86_64
+          path: dist/beroe-windows-x86_64.zip
+
+  desktop-macos:
+    name: Desktop (macOS arm64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install SDL2 via Homebrew
+        run: |
+          brew install sdl2 pkg-config
+          echo "LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+          echo "CPATH=$(brew --prefix)/include" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests and build beroe
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/src
+        run: |
+          cargo test --workspace
+          cargo build --release -p beroe-desktop
+          mkdir -p dist/macos
+          cp target/release/beroe LICENSE THIRD_PARTY_NOTICES.txt dist/macos/
+          tar -C dist/macos -czf dist/beroe-macos-arm64.tar.gz beroe LICENSE THIRD_PARTY_NOTICES.txt
+
+      - name: Upload macOS binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: beroe-macos-arm64
+          path: dist/beroe-macos-arm64.tar.gz
+
+  webos-ipk:
+    name: LG webOS IPK (ARMv7 softfp, glibc <= 2.31)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate webOS assets
+        run: |
+          if [ -f packaging/webos/gen_assets.py ]; then
+            python3 packaging/webos/gen_assets.py
+          fi
+
+      - name: Cross-compile beroe-webos
+        env:
+          CONTAINER_ENGINE: docker
+        run: |
+          ./scripts/build-webos.sh
+          if [ ! -d .sysroot ]; then
+            test -f .sysroot-stub/.beroe-stub-sysroot
+            test -f .sysroot-stub/usr/lib/libSDL2-2.0.so.0
+            test -f .sysroot-stub/usr/lib/libNDL_media.so.1
+          fi
+
+      - name: Package .ipk and manifest
+        run: |
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            VER="$(python3 -c 'import json; print(json.load(open("packaging/webos/appinfo.json"))["version"])')"
+            ./scripts/package-ipk.py --ipk-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/org.beroe.app_${VER}_arm.ipk"
+          else
+            ./scripts/package-ipk.py
+          fi
+
+      - name: Verify .ipk bundles no system shared libraries
+        run: |
+          python3 - <<'PY'
+          import gzip, io, pathlib, tarfile
+
+          ipks = sorted(pathlib.Path("dist").glob("org.beroe.app_*_arm.ipk"))
+          assert ipks, "expected dist/org.beroe.app_<ver>_arm.ipk"
+          raw = ipks[0].read_bytes()
+          assert raw.startswith(b"!<arch>\n"), "invalid ar header"
+          pos = 8
+          found_data = False
+          while pos + 60 <= len(raw):
+              hdr = raw[pos : pos + 60]
+              name = hdr[:16].decode("ascii").strip().rstrip("/")
+              size = int(hdr[48:58].decode("ascii").strip())
+              body = raw[pos + 60 : pos + 60 + size]
+              pos += 60 + size + (size % 2)
+              if name == "data.tar.gz":
+                  found_data = True
+                  with gzip.GzipFile(fileobj=io.BytesIO(body)) as gz:
+                      with tarfile.open(fileobj=gz, mode="r:*") as tf:
+                          members = [m.name for m in tf.getmembers()]
+                  bundled_so = [m for m in members if ".so" in pathlib.PurePosixPath(m).name]
+                  assert not bundled_so, f"forbidden shared libraries in .ipk: {bundled_so}"
+          assert found_data, "missing data.tar.gz in .ipk"
+          print(f"verified clean ipk: {ipks[0]} ({len(raw)} bytes, 0 bundled .so files)")
+          PY
+
+      - name: Upload webOS .ipk and manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: beroe-webos-arm-ipk
+          path: |
+            dist/*.ipk
+            dist/*.manifest.json
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [desktop-linux, desktop-windows, desktop-macos, webos-ipk]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/org.beroe.app_*_arm.ipk
+            release-assets/org.beroe.app.manifest.json
+            release-assets/beroe-linux-x86_64.tar.gz
+            release-assets/beroe-windows-x86_64.zip
+            release-assets/beroe-macos-arm64.tar.gz

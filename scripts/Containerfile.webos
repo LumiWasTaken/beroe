@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: MPL-2.0
+# Debian 11 (bullseye) provides gcc-arm-linux-gnueabi + libc6-dev-armel-cross (glibc 2.31),
+# matching webOS ARMv7 softfp (/lib/libc-2.31.so, /lib/ld-linux.so.3).
+# When .sysroot/ is absent, scripts/gen-stub-sysroot.py generates minimal C symbol stubs
+# into .sysroot-stub/ inside the container without proprietary libraries.
+
+FROM docker.io/library/debian:bullseye-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN printf 'deb http://archive.debian.org/debian bullseye main\ndeb http://archive.debian.org/debian-security bullseye-security main\n' > /etc/apt/sources.list && \
+    rm -f /etc/apt/sources.list.d/* && \
+    apt-get -o Acquire::Check-Valid-Until=false update && \
+    apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      git \
+      python3 \
+      pkg-config \
+      cmake \
+      ninja-build \
+      build-essential \
+      binutils \
+      file \
+      gcc-arm-linux-gnueabi \
+      g++-arm-linux-gnueabi \
+      libc6-dev-armel-cross \
+      libsdl2-dev \
+      libegl-dev \
+      libgles-dev \
+      libwayland-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    PATH=/opt/cargo/bin:$PATH \
+    BEROE_IN_CONTAINER=1
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+      sh -s -- -y --profile minimal --default-toolchain stable --target armv7-unknown-linux-gnueabi && \
+    chmod -R a+rX /opt/rustup && chmod -R a+rwX /opt/cargo
+
+WORKDIR /work

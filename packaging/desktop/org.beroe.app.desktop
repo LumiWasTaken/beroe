@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Beroe
+GenericName=Media Player
+Comment=Unofficial native Jellyfin client
+Exec=beroe %u
+TryExec=beroe
+Icon=org.beroe.app
+Terminal=false
+Categories=AudioVideo;Video;Player;TV;
+Keywords=Jellyfin;Media;Video;TV;Streaming;HTPC;
+MimeType=video/x-matroska;video/mp4;video/webm;application/vnd.apple.mpegurl;
+StartupNotify=true
+StartupWMClass=org.beroe.app
+PrefersNonDefaultGPU=true

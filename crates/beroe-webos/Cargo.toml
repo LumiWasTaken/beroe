@@ -1,0 +1,28 @@
+[package]
+name = "beroe-webos"
+description = "LG webOS TV application shell with SDL2 GLES 2.0, NDL_Media punch-through, and Magic Remote input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "beroe_webos"
+path = "src/lib.rs"
+
+[[bin]]
+name = "beroe-webos"
+path = "src/main.rs"
+
+[dependencies]
+beroe-models = { workspace = true }
+beroe-backend = { workspace = true }
+beroe-core = { workspace = true }
+beroe-ui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+libloading = "0.8"
