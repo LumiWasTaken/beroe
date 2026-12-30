@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::media::{ChapterInfo, MediaStream};
+use crate::media::{ChapterInfo, MediaSourceInfo, MediaStream};
 use crate::serde_helpers::{
     deserialize_non_negative_opt_u32, deserialize_non_negative_opt_u64,
     deserialize_non_negative_u64, deserialize_string_map, null_to_default,
 };
-use crate::settings::MediaSegmentPreferences;
+use crate::settings::{MediaSegmentPreferences, SubtitleSelectionMode, UserSettings};
 
 // Jellyfin timestamps use 100ns ticks.
 pub const TICKS_PER_MS: u64 = 10_000;
@@ -312,12 +312,18 @@ pub struct PlaybackPlan {
     pub height: Option<u32>,
     #[serde(default)]
     pub video_range_type: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_negative_opt_u64")]
+    pub source_bitrate_bps: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_non_negative_u64")]
     pub max_bitrate_bps: u64,
     #[serde(default, deserialize_with = "deserialize_non_negative_u64")]
     pub start_position_ms: u64,
     #[serde(default, deserialize_with = "deserialize_non_negative_opt_u64")]
     pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub prev_episode_id: Option<String>,
+    #[serde(default)]
+    pub next_episode_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_non_negative_opt_u32")]
     pub selected_audio_stream_index: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_non_negative_opt_u32")]
@@ -477,4 +483,204 @@ pub struct PlaybackProgressReport {
     pub event_name: PlaybackReportEvent,
     #[serde(deserialize_with = "null_to_default", alias = "failed")]
     pub failed: bool,
+}
+
+pub fn languages_match(stream_lang: Option<&str>, target: &str) -> bool {
+    stream_lang
+        .is_some_and(|actual| canonical_language_code(actual) == canonical_language_code(target))
+}
+
+pub fn canonical_language_code(code: &str) -> String {
+    let lower = code.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "en" | "eng" => "eng".to_string(),
+        "ja" | "jpn" => "jpn".to_string(),
+        "de" | "deu" | "ger" => "deu".to_string(),
+        "fr" | "fra" | "fre" => "fra".to_string(),
+        "es" | "spa" => "spa".to_string(),
+        "it" | "ita" => "ita".to_string(),
+        "pt" | "por" => "por".to_string(),
+        "zh" | "zho" | "chi" => "zho".to_string(),
+        "ko" | "kor" => "kor".to_string(),
+        "ru" | "rus" => "rus".to_string(),
+        "nl" | "nld" | "dut" => "nld".to_string(),
+        "pl" | "pol" => "pol".to_string(),
+        "sv" | "swe" => "swe".to_string(),
+        "cs" | "ces" | "cze" => "ces".to_string(),
+        "tr" | "tur" => "tur".to_string(),
+        "ar" | "ara" => "ara".to_string(),
+        "hi" | "hin" => "hin".to_string(),
+        "th" | "tha" => "tha".to_string(),
+        "vi" | "vie" => "vie".to_string(),
+        "id" | "ind" => "ind".to_string(),
+        "uk" | "ukr" => "ukr".to_string(),
+        "el" | "ell" | "gre" => "ell".to_string(),
+        "he" | "heb" => "heb".to_string(),
+        "fi" | "fin" => "fin".to_string(),
+        "da" | "dan" => "dan".to_string(),
+        "no" | "nor" | "nob" | "nno" => "nor".to_string(),
+        "hu" | "hun" => "hun".to_string(),
+        "ro" | "ron" | "rum" => "ron".to_string(),
+        _ => lower,
+    }
+}
+
+pub fn select_preferred_audio_stream(
+    audios: &[MediaStream],
+    default_audio_stream_index: Option<u32>,
+    requested: Option<u32>,
+    settings: &UserSettings,
+) -> Option<u32> {
+    if let Some(idx) = requested.filter(|&i| audios.iter().any(|s| s.index == i)) {
+        return Some(idx);
+    }
+    if let Some(pref) = settings
+        .preferred_audio_language
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Some(hit) = audios
+            .iter()
+            .find(|s| s.is_default && languages_match(s.language.as_deref(), pref))
+            .or_else(|| {
+                audios
+                    .iter()
+                    .find(|s| languages_match(s.language.as_deref(), pref))
+            })
+        {
+            return Some(hit.index);
+        }
+    }
+    default_audio_stream_index
+        .filter(|&i| audios.iter().any(|s| s.index == i))
+        .or_else(|| audios.iter().find(|s| s.is_default).map(|s| s.index))
+        .or_else(|| audios.first().map(|s| s.index))
+}
+
+pub fn select_preferred_subtitle_stream(
+    subs: &[MediaStream],
+    default_subtitle_stream_index: Option<u32>,
+    audio_language: Option<&str>,
+    settings: &UserSettings,
+) -> Option<u32> {
+    let pref = settings
+        .preferred_subtitle_language
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    let matches_pref = |s: &&MediaStream| match pref {
+        Some(l) => languages_match(s.language.as_deref(), l),
+        None => true,
+    };
+
+    match settings.subtitle_mode {
+        SubtitleSelectionMode::None => None,
+        SubtitleSelectionMode::OnlyForced => subs
+            .iter()
+            .find(|s| s.is_forced && matches_pref(s))
+            .map(|s| s.index),
+        SubtitleSelectionMode::Always => pref
+            .and_then(|l| {
+                subs.iter()
+                    .find(|s| !s.is_forced && languages_match(s.language.as_deref(), l))
+                    .or_else(|| {
+                        subs.iter()
+                            .find(|s| languages_match(s.language.as_deref(), l))
+                    })
+                    .map(|s| s.index)
+            })
+            .or_else(|| {
+                default_subtitle_stream_index.filter(|&i| subs.iter().any(|s| s.index == i))
+            })
+            .or_else(|| subs.iter().find(|s| s.is_default).map(|s| s.index)),
+        SubtitleSelectionMode::Smart => {
+            let Some(sub_lang) = pref else {
+                return select_default_subtitle_stream(subs, default_subtitle_stream_index, pref);
+            };
+            if !languages_match(audio_language, sub_lang) {
+                subs.iter()
+                    .find(|s| !s.is_forced && languages_match(s.language.as_deref(), sub_lang))
+                    .or_else(|| {
+                        subs.iter()
+                            .find(|s| languages_match(s.language.as_deref(), sub_lang))
+                    })
+                    .map(|s| s.index)
+                    .or_else(|| {
+                        default_subtitle_stream_index.filter(|&i| {
+                            subs.iter().any(|s| {
+                                s.index == i
+                                    && s.language.as_deref().is_none_or(|sl| {
+                                        let t = sl.trim();
+                                        t.is_empty() || t.eq_ignore_ascii_case("und")
+                                    })
+                            })
+                        })
+                    })
+            } else {
+                subs.iter()
+                    .find(|s| s.is_forced && languages_match(s.language.as_deref(), sub_lang))
+                    .map(|s| s.index)
+            }
+        }
+        SubtitleSelectionMode::Default => {
+            select_default_subtitle_stream(subs, default_subtitle_stream_index, pref)
+        }
+    }
+}
+
+fn select_default_subtitle_stream(
+    subs: &[MediaStream],
+    default_subtitle_stream_index: Option<u32>,
+    pref: Option<&str>,
+) -> Option<u32> {
+    if let Some(sub_lang) = pref {
+        if let Some(hit) = subs.iter().find(|s| {
+            (s.is_default || s.is_forced) && languages_match(s.language.as_deref(), sub_lang)
+        }) {
+            return Some(hit.index);
+        }
+    }
+    default_subtitle_stream_index
+        .filter(|&i| subs.iter().any(|s| s.index == i))
+        .or_else(|| {
+            subs.iter()
+                .find(|s| {
+                    (s.is_default || s.is_forced)
+                        && pref.is_none_or(|l| languages_match(s.language.as_deref(), l))
+                })
+                .map(|s| s.index)
+        })
+        .or_else(|| subs.iter().find(|s| s.is_default).map(|s| s.index))
+}
+
+impl MediaSourceInfo {
+    pub fn select_audio_stream_index(
+        &self,
+        requested: Option<u32>,
+        settings: &UserSettings,
+    ) -> Option<u32> {
+        let audios: Vec<MediaStream> = self.audio_streams().into_iter().cloned().collect();
+        select_preferred_audio_stream(
+            &audios,
+            self.default_audio_stream_index,
+            requested,
+            settings,
+        )
+    }
+
+    pub fn select_subtitle_stream_index(
+        &self,
+        chosen_audio_index: Option<u32>,
+        settings: &UserSettings,
+    ) -> Option<u32> {
+        let subs: Vec<MediaStream> = self.subtitle_streams().into_iter().cloned().collect();
+        let audio_lang = chosen_audio_index
+            .and_then(|idx| self.media_streams.iter().find(|s| s.index == idx))
+            .and_then(|s| s.language.as_deref());
+        select_preferred_subtitle_stream(
+            &subs,
+            self.default_subtitle_stream_index,
+            audio_lang,
+            settings,
+        )
+    }
 }

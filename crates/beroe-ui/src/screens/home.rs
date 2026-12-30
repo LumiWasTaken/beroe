@@ -46,6 +46,216 @@ pub struct HomeFocusSnapshot {
     pub scroll_y: f32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CardContextAction {
+    Play {
+        item_id: String,
+        start_position_ms: Option<u64>,
+        label: &'static str,
+    },
+    OpenDetail {
+        item_id: String,
+        label: &'static str,
+    },
+    OpenLibrary {
+        view: LibraryView,
+        label: &'static str,
+    },
+    GoToSeries {
+        series_id: String,
+    },
+    TogglePlayed {
+        item_id: String,
+        next_played: bool,
+    },
+    ToggleFavorite {
+        item_id: String,
+        next_favorite: bool,
+    },
+}
+
+impl CardContextAction {
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Play { label, .. }
+            | Self::OpenDetail { label, .. }
+            | Self::OpenLibrary { label, .. } => label,
+            Self::GoToSeries { .. } => "Go to Series",
+            Self::TogglePlayed { next_played, .. } => {
+                if *next_played {
+                    "Mark Played"
+                } else {
+                    "Mark Unplayed"
+                }
+            }
+            Self::ToggleFavorite { next_favorite, .. } => {
+                if *next_favorite {
+                    "Add to Favorites"
+                } else {
+                    "Remove from Favorites"
+                }
+            }
+        }
+    }
+
+    pub fn into_app_action(self) -> AppAction {
+        match self {
+            Self::Play {
+                item_id,
+                start_position_ms,
+                ..
+            } => AppAction::StartPlayback {
+                item_id,
+                media_source_id: None,
+                start_position_ms,
+                audio_stream_index: None,
+                subtitle_stream_index: None,
+            },
+            Self::OpenDetail { item_id, .. } => AppAction::OpenItemDetail { item_id },
+            Self::OpenLibrary { view, .. } => AppAction::OpenLibrary { view },
+            Self::GoToSeries { series_id } => AppAction::OpenItemDetail { item_id: series_id },
+            Self::TogglePlayed {
+                item_id,
+                next_played,
+            } => AppAction::SetPlayed {
+                item_id,
+                played: next_played,
+            },
+            Self::ToggleFavorite {
+                item_id,
+                next_favorite,
+            } => AppAction::SetFavorite {
+                item_id,
+                favorite: next_favorite,
+            },
+        }
+    }
+
+    pub fn build_for_item(item: &MediaItem) -> Vec<Self> {
+        if item.id.trim().is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(5);
+        if item.is_playable() {
+            if item.is_resumable() {
+                out.push(Self::Play {
+                    item_id: item.id.clone(),
+                    start_position_ms: Some(item.resume_position_ms()),
+                    label: "Resume",
+                });
+                out.push(Self::Play {
+                    item_id: item.id.clone(),
+                    start_position_ms: Some(0),
+                    label: "Play from Beginning",
+                });
+            } else {
+                out.push(Self::Play {
+                    item_id: item.id.clone(),
+                    start_position_ms: Some(0),
+                    label: "Play",
+                });
+            }
+        } else if item.is_playable_container() {
+            out.push(Self::Play {
+                item_id: item.id.clone(),
+                start_position_ms: None,
+                label: "Play",
+            });
+            if item.is_browsable_container() {
+                out.push(Self::OpenLibrary {
+                    view: item.to_library_view(),
+                    label: "Open",
+                });
+            } else {
+                out.push(Self::OpenDetail {
+                    item_id: item.id.clone(),
+                    label: "Open",
+                });
+            }
+        } else if item.is_browsable_container() {
+            out.push(Self::OpenLibrary {
+                view: item.to_library_view(),
+                label: "Open",
+            });
+        } else {
+            out.push(Self::OpenDetail {
+                item_id: item.id.clone(),
+                label: "Open",
+            });
+        }
+
+        if let Some(series_id) = item
+            .series_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|sid| !sid.is_empty() && *sid != item.id.trim())
+        {
+            out.push(Self::GoToSeries {
+                series_id: series_id.to_string(),
+            });
+        }
+
+        if !matches!(
+            item.kind,
+            MediaItemKind::Person
+                | MediaItemKind::Folder
+                | MediaItemKind::CollectionFolder
+                | MediaItemKind::UserView
+        ) {
+            out.push(Self::TogglePlayed {
+                item_id: item.id.clone(),
+                next_played: !item.user_data.played,
+            });
+        }
+
+        if !matches!(
+            item.kind,
+            MediaItemKind::Folder | MediaItemKind::CollectionFolder | MediaItemKind::UserView
+        ) {
+            out.push(Self::ToggleFavorite {
+                item_id: item.id.clone(),
+                next_favorite: !item.user_data.is_favorite,
+            });
+        }
+
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveCardContextMenu {
+    item_id: String,
+    title: String,
+    subtitle: Option<String>,
+    shelf_idx: usize,
+    col_idx: usize,
+    fallback_anchor: UiRect,
+    actions: Vec<CardContextAction>,
+    focused_row: usize,
+    open_anim: f32,
+    row_focus_anim: Vec<f32>,
+}
+
+impl ActiveCardContextMenu {
+    fn patch_flags(&mut self, played: Option<bool>, favorite: Option<bool>) {
+        for act in &mut self.actions {
+            match act {
+                CardContextAction::TogglePlayed { next_played, .. } => {
+                    if let Some(p) = played {
+                        *next_played = !p;
+                    }
+                }
+                CardContextAction::ToggleFavorite { next_favorite, .. } => {
+                    if let Some(f) = favorite {
+                        *next_favorite = !f;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ShelfEntry {
     LibraryTile(LibraryView),
@@ -128,6 +338,7 @@ pub struct HomeScreen {
     header: TopHeaderBar,
     focus_in_header: bool,
     header_focus_anim: f32,
+    active_session_key: Option<(String, String)>,
     feed: HomeFeed,
     favorites: SearchResults,
     favorites_loaded: bool,
@@ -136,6 +347,7 @@ pub struct HomeScreen {
     focused_shelf: usize,
     scroll_y: f32,
     target_scroll_y: f32,
+    context_menu: Option<ActiveCardContextMenu>,
 
     enable_backdrops: bool,
     pending_backdrop: Option<(String, String, String)>,
@@ -161,6 +373,7 @@ impl HomeScreen {
             header: TopHeaderBar::new_home(),
             focus_in_header: false,
             header_focus_anim: 0.0,
+            active_session_key: None,
             feed: HomeFeed::default(),
             favorites: SearchResults::default(),
             favorites_loaded: false,
@@ -168,6 +381,7 @@ impl HomeScreen {
             focused_shelf: 0,
             scroll_y: 0.0,
             target_scroll_y: 0.0,
+            context_menu: None,
             enable_backdrops: true,
             pending_backdrop: None,
             active_backdrop_source: None,
@@ -190,6 +404,52 @@ impl HomeScreen {
 
     pub fn set_session(&mut self, session: Option<&AuthSession>) {
         self.header.set_session(session);
+        let next_key = session.map(|sess| {
+            let scope = if !sess.server_id.trim().is_empty() {
+                sess.server_id.trim().to_string()
+            } else {
+                sess.server_url.trim().trim_end_matches('/').to_string()
+            };
+            (scope, sess.user_id.clone())
+        });
+        let should_reset = match (&self.active_session_key, &next_key) {
+            (_, None) => true,
+            (Some(prev), Some(next)) => prev != next,
+            (None, Some(_)) => false,
+        };
+        self.active_session_key = next_key;
+        if should_reset {
+            self.feed = HomeFeed::default();
+            self.favorites = SearchResults::default();
+            self.favorites_loaded = false;
+            self.shelves.clear();
+            self.focused_shelf = 0;
+            self.focus_in_header = false;
+            self.scroll_y = 0.0;
+            self.target_scroll_y = 0.0;
+            self.context_menu = None;
+            self.pending_backdrop = None;
+            self.active_backdrop_source = None;
+            self.prev_backdrop_key = None;
+            self.active_backdrop_key = None;
+            self.backdrop_fade = 1.0;
+            self.requested_images.clear();
+            self.header.set_active_tab(HeaderTabId::Home);
+            self.is_loading = session.is_some();
+        } else if session.is_some() && self.shelves.is_empty() {
+            self.is_loading = true;
+        }
+    }
+
+    pub const fn is_context_menu_open(&self) -> bool {
+        self.context_menu.is_some()
+    }
+
+    pub fn context_menu_labels(&self) -> Vec<&'static str> {
+        self.context_menu
+            .as_ref()
+            .map(|m| m.actions.iter().map(CardContextAction::label).collect())
+            .unwrap_or_default()
     }
 
     pub fn apply_settings(&mut self, settings: &UserSettings) {
@@ -227,6 +487,7 @@ impl HomeScreen {
     }
 
     pub fn restore_snapshot(&mut self, snapshot: &HomeFocusSnapshot) {
+        self.context_menu = None;
         if self.header.active_tab() != &snapshot.active_tab {
             self.header.set_active_tab(snapshot.active_tab.clone());
             self.rebuild_shelves();
@@ -274,7 +535,15 @@ impl HomeScreen {
 
     pub fn is_animating(&self) -> bool {
         let header_tgt = if self.focus_in_header { 1.0 } else { 0.0 };
-        self.is_scrolling()
+        let menu_animating = self.context_menu.as_ref().is_some_and(|menu| {
+            (menu.open_anim - 1.0).abs() > 0.005
+                || menu.row_focus_anim.iter().enumerate().any(|(idx, &p)| {
+                    let tgt = if idx == menu.focused_row { 1.0 } else { 0.0 };
+                    (p - tgt).abs() > 0.005
+                })
+        });
+        menu_animating
+            || self.is_scrolling()
             || (self.header_focus_anim - header_tgt).abs() > 0.005
             || self.pending_backdrop.is_some()
             || self.backdrop_fade < 1.0
@@ -295,6 +564,7 @@ impl HomeScreen {
     }
 
     pub fn apply_event(&mut self, event: &CoreEvent) -> Vec<AppAction> {
+        let mut extra_actions = Vec::new();
         match event {
             CoreEvent::HomeLoaded { feed } => {
                 self.is_loading = false;
@@ -321,6 +591,16 @@ impl HomeScreen {
                 for row in &mut self.feed.latest_rows {
                     Self::patch_item_flags(&mut row.items, item_id, *played, *favorite);
                 }
+                Self::patch_item_flags(&mut self.favorites.movies, item_id, *played, *favorite);
+                Self::patch_item_flags(&mut self.favorites.series, item_id, *played, *favorite);
+                Self::patch_item_flags(&mut self.favorites.episodes, item_id, *played, *favorite);
+                Self::patch_item_flags(&mut self.favorites.people, item_id, *played, *favorite);
+                Self::patch_item_flags(
+                    &mut self.favorites.collections,
+                    item_id,
+                    *played,
+                    *favorite,
+                );
                 for shelf in &mut self.shelves {
                     for entry in &mut shelf.entries {
                         if let ShelfEntry::Media(item) = entry {
@@ -335,13 +615,35 @@ impl HomeScreen {
                         }
                     }
                 }
+                if *favorite == Some(false) {
+                    self.favorites.movies.retain(|m| m.id != *item_id);
+                    self.favorites.series.retain(|m| m.id != *item_id);
+                    self.favorites.episodes.retain(|m| m.id != *item_id);
+                    self.favorites.people.retain(|m| m.id != *item_id);
+                    self.favorites.collections.retain(|m| m.id != *item_id);
+                    if self.header.active_tab() == &HeaderTabId::Favorites {
+                        self.rebuild_shelves();
+                    }
+                }
+                if favorite.is_some() {
+                    self.favorites_loaded = false;
+                    if self.header.active_tab() == &HeaderTabId::Favorites {
+                        extra_actions.push(AppAction::LoadFavorites);
+                    }
+                }
+                if let Some(ref mut menu) = self.context_menu {
+                    if menu.item_id == *item_id {
+                        menu.patch_flags(*played, *favorite);
+                    }
+                }
             }
             CoreEvent::Error { .. } => {
                 self.is_loading = false;
             }
             _ => {}
         }
-        self.collect_visible_image_requests()
+        extra_actions.extend(self.collect_visible_image_requests());
+        extra_actions
     }
 
     fn patch_item_flags(
@@ -726,6 +1028,16 @@ impl HomeScreen {
             step_focus_progress(self.header_focus_anim, self.focus_in_header, dt_sec);
         self.scroll_y = exp_smooth(self.scroll_y, self.target_scroll_y, 16.0, dt_sec);
 
+        if let Some(ref mut menu) = self.context_menu {
+            menu.open_anim = step_focus_progress(menu.open_anim, true, dt_sec);
+            if menu.row_focus_anim.len() != menu.actions.len() {
+                menu.row_focus_anim.resize(menu.actions.len(), 0.0);
+            }
+            for (idx, prog) in menu.row_focus_anim.iter_mut().enumerate() {
+                *prog = step_focus_progress(*prog, idx == menu.focused_row, dt_sec);
+            }
+        }
+
         for (s_idx, shelf) in self.shelves.iter_mut().enumerate() {
             shelf.scroll_x = exp_smooth(shelf.scroll_x, shelf.target_scroll_x, 16.0, dt_sec);
             let shelf_focused = !self.focus_in_header && s_idx == self.focused_shelf;
@@ -824,28 +1136,34 @@ impl HomeScreen {
         match entry {
             ShelfEntry::LibraryTile(view) => vec![AppAction::OpenLibrary { view: view.clone() }],
             ShelfEntry::Media(item) => {
-                if play_immediately
-                    && matches!(
-                        item.kind,
-                        MediaItemKind::Movie
-                            | MediaItemKind::Episode
-                            | MediaItemKind::Video
-                            | MediaItemKind::MusicVideo
-                            | MediaItemKind::Trailer
-                            | MediaItemKind::Recording
-                    )
-                {
-                    let resume_ms = if item.is_resumable() {
-                        Some(item.resume_position_ms())
-                    } else {
-                        Some(0)
-                    };
-                    vec![AppAction::StartPlayback {
-                        item_id: item.id.clone(),
-                        media_source_id: None,
-                        start_position_ms: resume_ms,
-                        audio_stream_index: None,
-                        subtitle_stream_index: None,
+                if play_immediately {
+                    if item.is_playable() {
+                        let resume_ms = if item.is_resumable() {
+                            Some(item.resume_position_ms())
+                        } else {
+                            Some(0)
+                        };
+                        return vec![AppAction::StartPlayback {
+                            item_id: item.id.clone(),
+                            media_source_id: None,
+                            start_position_ms: resume_ms,
+                            audio_stream_index: None,
+                            subtitle_stream_index: None,
+                        }];
+                    }
+                    if item.is_playable_container() {
+                        return vec![AppAction::StartPlayback {
+                            item_id: item.id.clone(),
+                            media_source_id: None,
+                            start_position_ms: None,
+                            audio_stream_index: None,
+                            subtitle_stream_index: None,
+                        }];
+                    }
+                }
+                if item.is_browsable_container() {
+                    vec![AppAction::OpenLibrary {
+                        view: item.to_library_view(),
                     }]
                 } else {
                     vec![AppAction::OpenItemDetail {
@@ -853,6 +1171,207 @@ impl HomeScreen {
                     }]
                 }
             }
+        }
+    }
+
+    fn card_screen_rect(&self, s_idx: usize, c_idx: usize) -> Option<UiRect> {
+        let shelf = self.shelves.get(s_idx)?;
+        if c_idx >= shelf.entries.len() {
+            return None;
+        }
+        let (card_w, card_h) = shelf.card_dimensions();
+        let x = shelf.card_x(c_idx) - shelf.scroll_x;
+        let y = self.shelf_top_y(s_idx) - self.scroll_y + 42.0 + SHELF_SCALE_PAD_Y;
+        Some(UiRect::new(x, y, card_w, card_h))
+    }
+
+    fn open_context_menu_for_card(&mut self, s_idx: usize, c_idx: usize) -> bool {
+        let anchor = self.card_screen_rect(s_idx, c_idx).unwrap_or_else(|| {
+            UiRect::new(
+                LOGICAL_WIDTH * 0.5 - 150.0,
+                LOGICAL_HEIGHT * 0.5 - 150.0,
+                300.0,
+                300.0,
+            )
+        });
+        let Some(shelf) = self.shelves.get(s_idx) else {
+            return false;
+        };
+        let Some(ShelfEntry::Media(item)) = shelf.entries.get(c_idx) else {
+            return false;
+        };
+        let actions = CardContextAction::build_for_item(item);
+        if actions.is_empty() {
+            return false;
+        }
+        let mut row_focus_anim = vec![0.0; actions.len()];
+        row_focus_anim[0] = 1.0;
+        let title = Self::primary_label_for_item(item).to_string();
+        let subtitle = Self::secondary_label_for_item(&shelf.id, item);
+        self.context_menu = Some(ActiveCardContextMenu {
+            item_id: item.id.clone(),
+            title,
+            subtitle,
+            shelf_idx: s_idx,
+            col_idx: c_idx,
+            fallback_anchor: anchor,
+            actions,
+            focused_row: 0,
+            open_anim: 0.25,
+            row_focus_anim,
+        });
+        true
+    }
+
+    fn context_menu_layout(&self, menu: &ActiveCardContextMenu) -> (UiRect, f32, Vec<UiRect>) {
+        let sheet_w = 420.0;
+        let pad_x = 20.0;
+        let header_h = if menu.subtitle.is_some() { 84.0 } else { 60.0 };
+        let row_h = 50.0;
+        let row_gap = 6.0;
+        let pad_bottom = 18.0;
+        let n = menu.actions.len();
+        let rows_total_h = (n as f32) * row_h + (n.saturating_sub(1) as f32) * row_gap;
+        let sheet_h = header_h + rows_total_h + pad_bottom;
+
+        let anchor = self
+            .card_screen_rect(menu.shelf_idx, menu.col_idx)
+            .unwrap_or(menu.fallback_anchor);
+        let (acx, acy) = anchor.center();
+        let min_x = HEADER_SIDE_PADDING;
+        let max_x = (LOGICAL_WIDTH - HEADER_SIDE_PADDING - sheet_w).max(min_x);
+        let min_y = 48.0;
+        let max_y = (LOGICAL_HEIGHT - 48.0 - sheet_h).max(min_y);
+        let sheet_x = (acx - sheet_w * 0.5).clamp(min_x, max_x);
+        let sheet_y = (acy - sheet_h * 0.5).clamp(min_y, max_y);
+        let sheet = UiRect::new(sheet_x, sheet_y, sheet_w, sheet_h);
+
+        let rows = (0..n)
+            .map(|i| {
+                UiRect::new(
+                    sheet_x + pad_x,
+                    sheet_y + header_h + (i as f32) * (row_h + row_gap),
+                    sheet_w - pad_x * 2.0,
+                    row_h,
+                )
+            })
+            .collect();
+        (sheet, header_h, rows)
+    }
+
+    fn handle_context_menu_input(&mut self, event: &InputEvent) -> HomeInputResult {
+        let Some(ref menu) = self.context_menu else {
+            return HomeInputResult::default();
+        };
+        let (sheet_rect, _, row_rects) = self.context_menu_layout(menu);
+
+        match event {
+            InputEvent::PointerMove { x, y, .. } => {
+                if let Some(hit) = row_rects.iter().position(|r| r.contains(*x, *y)) {
+                    if let Some(ref mut active) = self.context_menu {
+                        active.focused_row = hit;
+                    }
+                }
+                HomeInputResult::default()
+            }
+            InputEvent::PointerDown {
+                x,
+                y,
+                button: PointerButton::Primary,
+            } => {
+                if let Some(hit) = row_rects.iter().position(|r| r.contains(*x, *y)) {
+                    let Some(mut active) = self.context_menu.take() else {
+                        return HomeInputResult::default();
+                    };
+                    if hit < active.actions.len() {
+                        let act = active.actions.swap_remove(hit).into_app_action();
+                        return HomeInputResult {
+                            actions: vec![act],
+                            signal: None,
+                        };
+                    }
+                } else if !sheet_rect.contains(*x, *y) {
+                    self.context_menu = None;
+                }
+                HomeInputResult::default()
+            }
+            InputEvent::PointerDown {
+                x,
+                y,
+                button: PointerButton::Secondary,
+            } => {
+                if let Some((s_idx, c_idx)) = self.hit_test_card(*x, *y) {
+                    self.focus_in_header = false;
+                    self.focused_shelf = s_idx;
+                    self.shelves[s_idx].focused_col = c_idx;
+                    self.queue_backdrop_for_focused_card();
+                    if !self.open_context_menu_for_card(s_idx, c_idx) {
+                        self.context_menu = None;
+                    }
+                } else {
+                    self.context_menu = None;
+                }
+                HomeInputResult::default()
+            }
+            InputEvent::KeyDown { key, .. } => match key {
+                KeyCode::Back | KeyCode::Menu | KeyCode::Red | KeyCode::Blue | KeyCode::Info => {
+                    self.context_menu = None;
+                    HomeInputResult::default()
+                }
+                KeyCode::Up => {
+                    if let Some(ref mut active) = self.context_menu {
+                        active.focused_row = active.focused_row.saturating_sub(1);
+                    }
+                    HomeInputResult::default()
+                }
+                KeyCode::Down => {
+                    if let Some(ref mut active) = self.context_menu {
+                        if !active.actions.is_empty() {
+                            active.focused_row =
+                                (active.focused_row + 1).min(active.actions.len() - 1);
+                        }
+                    }
+                    HomeInputResult::default()
+                }
+                KeyCode::Ok => {
+                    let Some(mut active) = self.context_menu.take() else {
+                        return HomeInputResult::default();
+                    };
+                    if active.focused_row < active.actions.len() {
+                        let act = active
+                            .actions
+                            .swap_remove(active.focused_row)
+                            .into_app_action();
+                        HomeInputResult {
+                            actions: vec![act],
+                            signal: None,
+                        }
+                    } else {
+                        HomeInputResult::default()
+                    }
+                }
+                KeyCode::Search => {
+                    self.context_menu = None;
+                    HomeInputResult {
+                        actions: Vec::new(),
+                        signal: Some(HomeNavSignal::OpenSearch),
+                    }
+                }
+                KeyCode::Home => {
+                    self.context_menu = None;
+                    self.header.set_active_tab(HeaderTabId::Home);
+                    self.focus_in_header = false;
+                    self.focused_shelf = 0;
+                    self.target_scroll_y = 0.0;
+                    self.rebuild_shelves();
+                    HomeInputResult {
+                        actions: self.collect_visible_image_requests(),
+                        signal: None,
+                    }
+                }
+                _ => HomeInputResult::default(),
+            },
+            _ => HomeInputResult::default(),
         }
     }
 
@@ -933,6 +1452,9 @@ impl HomeScreen {
         } else {
             event
         };
+        if self.context_menu.is_some() {
+            return self.handle_context_menu_input(event);
+        }
         let header_y = -self.scroll_y;
 
         match event {
@@ -977,6 +1499,20 @@ impl HomeScreen {
                         actions: self.activate_focused_entry(false),
                         signal: None,
                     };
+                }
+                return HomeInputResult::default();
+            }
+            InputEvent::PointerDown {
+                x,
+                y,
+                button: PointerButton::Secondary,
+            } => {
+                if let Some((s_idx, c_idx)) = self.hit_test_card(*x, *y) {
+                    self.focus_in_header = false;
+                    self.focused_shelf = s_idx;
+                    self.shelves[s_idx].focused_col = c_idx;
+                    self.queue_backdrop_for_focused_card();
+                    let _ = self.open_context_menu_for_card(s_idx, c_idx);
                 }
                 return HomeInputResult::default();
             }
@@ -1091,6 +1627,11 @@ impl HomeScreen {
                 KeyCode::Play | KeyCode::PlayPause => {
                     result.actions = self.activate_focused_entry(true);
                 }
+                KeyCode::Menu | KeyCode::Red | KeyCode::Blue | KeyCode::Info => {
+                    if let Some((s_idx, c_idx)) = self.focused_card_coords() {
+                        let _ = self.open_context_menu_for_card(s_idx, c_idx);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1170,12 +1711,8 @@ impl HomeScreen {
             return Some(item.name.clone());
         }
         if item.kind == MediaItemKind::Series {
-            if let Some(y) = item.production_year {
-                return if item.status.as_deref() == Some("Continuing") {
-                    Some(format!("{y} - Present"))
-                } else {
-                    Some(y.to_string())
-                };
+            if let Some(yr) = item.year_range_label() {
+                return Some(yr);
             }
         }
         match (item.production_year, item.formatted_runtime()) {
@@ -1423,6 +1960,97 @@ impl HomeScreen {
 
         self.header
             .render(canvas, -self.scroll_y, self.focus_in_header);
+
+        if let Some(ref menu) = self.context_menu {
+            self.render_context_menu(canvas, menu);
+        }
+    }
+
+    fn render_context_menu(&self, canvas: &mut dyn ScreenCanvas, menu: &ActiveCardContextMenu) {
+        let open_eased = ease_out_cubic(menu.open_anim).clamp(0.01, 1.0);
+        let (sheet, header_h, row_rects) = self.context_menu_layout(menu);
+        let scrim_alpha = (176.0 * open_eased).round().clamp(0.0, 255.0) as u8;
+
+        // Pass 1: coalesce scrim, sheet, divider, and row pills into one SDF batch.
+        canvas.draw_quad(
+            UiRect::new(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT),
+            QuadStyle::solid(UiColor::rgba(10, 10, 12, scrim_alpha), 0.0),
+        );
+        canvas.draw_quad(
+            sheet,
+            QuadStyle::solid(TvColors::BG_PAPER.scale_alpha(open_eased), 10.0)
+                .with_border(1.5, TvColors::DIVIDER.scale_alpha(open_eased))
+                .with_shadow(
+                    24.0 * open_eased,
+                    TvColors::CARD_SHADOW.scale_alpha(open_eased),
+                ),
+        );
+        canvas.draw_quad(
+            UiRect::new(
+                sheet.x + 20.0,
+                sheet.y + header_h - 10.0,
+                sheet.w - 40.0,
+                1.0,
+            ),
+            QuadStyle::solid(TvColors::DIVIDER.scale_alpha(open_eased), 0.5),
+        );
+        for (idx, rect) in row_rects.iter().enumerate() {
+            let row_prog = menu
+                .row_focus_anim
+                .get(idx)
+                .copied()
+                .unwrap_or(if idx == menu.focused_row { 1.0 } else { 0.0 });
+            let row_eased = ease_out_cubic(row_prog);
+            let fill = TvColors::ACTION_HOVER
+                .lerp(TvColors::ACCENT, row_eased)
+                .scale_alpha(open_eased);
+            canvas.draw_quad(*rect, QuadStyle::solid(fill, 6.0));
+        }
+
+        // Pass 2: coalesce title, subtitle, and row labels into one glyph-atlas batch.
+        canvas.draw_text(
+            (sheet.x + 24.0, sheet.y + 18.0),
+            &menu.title,
+            TextStyle::new(
+                20.5,
+                TvColors::TEXT_PRIMARY.scale_alpha(open_eased),
+                FontWeight::Bold,
+            )
+            .with_max_width((sheet.w - 48.0).max(48.0)),
+        );
+        if let Some(ref sub) = menu.subtitle {
+            canvas.draw_text(
+                (sheet.x + 24.0, sheet.y + 45.0),
+                sub,
+                TextStyle::new(
+                    15.0,
+                    TvColors::TEXT_SECONDARY.scale_alpha(open_eased),
+                    FontWeight::Regular,
+                )
+                .with_max_width((sheet.w - 48.0).max(48.0)),
+            );
+        }
+        for (idx, rect) in row_rects.iter().enumerate() {
+            let row_prog = menu
+                .row_focus_anim
+                .get(idx)
+                .copied()
+                .unwrap_or(if idx == menu.focused_row { 1.0 } else { 0.0 });
+            let row_eased = ease_out_cubic(row_prog);
+            let fg = TvColors::TEXT_PRIMARY
+                .lerp(TvColors::ACCENT_CONTRAST, row_eased)
+                .scale_alpha(open_eased);
+            let weight = if row_eased > 0.4 {
+                FontWeight::Bold
+            } else {
+                FontWeight::Medium
+            };
+            canvas.draw_text(
+                (rect.x + 18.0, rect.y + 13.5),
+                menu.actions[idx].label(),
+                TextStyle::new(18.0, fg, weight).with_max_width((rect.w - 36.0).max(48.0)),
+            );
+        }
     }
 }
 
@@ -1683,5 +2311,251 @@ mod tests {
         assert!(texts.contains(&"S1:E5 - Phantoms of the Dead"));
         assert!(texts.contains(&"Apex"));
         assert!(texts.contains(&"S2:E12"));
+    }
+
+    #[test]
+    fn home_card_context_menu_supports_menu_red_blue_secondary_click_and_series_jump() {
+        let tv_view = LibraryView {
+            id: "lib-tv".to_string(),
+            name: "Shows".to_string(),
+            collection_type: CollectionType::TvShows,
+            ..Default::default()
+        };
+        let resume_ep = MediaItem {
+            id: "ep-42".to_string(),
+            name: "Departure".to_string(),
+            series_id: Some("ser-orbit".to_string()),
+            series_name: Some("Orbit".to_string()),
+            kind: MediaItemKind::Episode,
+            parent_index_number: Some(1),
+            index_number: Some(2),
+            run_time_ticks: Some(1800 * TICKS_PER_SECOND),
+            user_data: UserItemData {
+                playback_position_ticks: 450 * TICKS_PER_SECOND,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut home = HomeScreen::new();
+        let _ = home.apply_event(&CoreEvent::HomeLoaded {
+            feed: HomeFeed {
+                views: vec![tv_view],
+                resume: vec![resume_ep],
+                next_up: Vec::new(),
+                latest_rows: Vec::new(),
+            },
+        });
+
+        let _ = home.handle_input(&key_down(KeyCode::Down));
+        assert_eq!(home.focused_card_coords(), Some((1, 0)));
+
+        for open_key in [KeyCode::Menu, KeyCode::Red, KeyCode::Blue] {
+            let _ = home.handle_input(&key_down(open_key));
+            assert!(home.is_context_menu_open());
+            assert_eq!(
+                home.context_menu_labels(),
+                vec![
+                    "Resume",
+                    "Play from Beginning",
+                    "Go to Series",
+                    "Mark Played",
+                    "Add to Favorites",
+                ]
+            );
+            let _ = home.handle_input(&key_down(KeyCode::Back));
+            assert!(!home.is_context_menu_open());
+        }
+
+        // Play from Beginning via row 1.
+        let _ = home.handle_input(&key_down(KeyCode::Menu));
+        let mut canvas = DrawCommandList::new();
+        home.render(&mut canvas);
+        assert!(canvas.commands().iter().any(|c| matches!(
+            c,
+            super::super::keyboard::DrawCommand::Text { text, .. } if text == "Go to Series"
+        )));
+        for _ in 0..20 {
+            let _ = home.tick(0.05);
+        }
+        assert!(!home.is_animating());
+
+        let _ = home.handle_input(&key_down(KeyCode::Down));
+        let restart = home.handle_input(&key_down(KeyCode::Ok));
+        assert!(!home.is_context_menu_open());
+        assert_eq!(
+            restart.actions,
+            vec![AppAction::StartPlayback {
+                item_id: "ep-42".to_string(),
+                media_source_id: None,
+                start_position_ms: Some(0),
+                audio_stream_index: None,
+                subtitle_stream_index: None,
+            }]
+        );
+
+        // Go to Series via row 2.
+        let _ = home.handle_input(&key_down(KeyCode::Red));
+        let _ = home.handle_input(&key_down(KeyCode::Down));
+        let _ = home.handle_input(&key_down(KeyCode::Down));
+        let jump_series = home.handle_input(&key_down(KeyCode::Ok));
+        assert_eq!(
+            jump_series.actions,
+            vec![AppAction::OpenItemDetail {
+                item_id: "ser-orbit".to_string(),
+            }]
+        );
+
+        // Mark Played + Add to Favorites toggle labels after ItemUserDataUpdated.
+        let _ = home.handle_input(&key_down(KeyCode::Blue));
+        let _ = home.handle_input(&key_down(KeyCode::Down));
+        let _ = home.handle_input(&key_down(KeyCode::Down));
+        let _ = home.handle_input(&key_down(KeyCode::Down));
+        let mark_played = home.handle_input(&key_down(KeyCode::Ok));
+        assert_eq!(
+            mark_played.actions,
+            vec![AppAction::SetPlayed {
+                item_id: "ep-42".to_string(),
+                played: true,
+            }]
+        );
+        let _ = home.apply_event(&CoreEvent::ItemUserDataUpdated {
+            item_id: "ep-42".to_string(),
+            played: Some(true),
+            favorite: Some(true),
+        });
+
+        let card_rect = home.card_screen_rect(1, 0).expect("resume card rect");
+        let (cx, cy) = card_rect.center();
+        let _ = home.handle_input(&InputEvent::PointerDown {
+            x: cx,
+            y: cy,
+            button: PointerButton::Secondary,
+        });
+        assert!(home.is_context_menu_open());
+        assert_eq!(
+            home.context_menu_labels(),
+            vec![
+                "Play",
+                "Go to Series",
+                "Mark Unplayed",
+                "Remove from Favorites",
+            ]
+        );
+    }
+
+    #[test]
+    fn home_play_starts_series_and_season_immediately_and_syncs_favorites_and_sessions() {
+        let tv_view = LibraryView {
+            id: "lib-tv".to_string(),
+            name: "Shows".to_string(),
+            collection_type: CollectionType::TvShows,
+            ..Default::default()
+        };
+        let series_item = MediaItem {
+            id: "ser-99".to_string(),
+            name: "Solstice".to_string(),
+            kind: MediaItemKind::Series,
+            production_year: Some(2015),
+            end_date: Some("2016-09-25T00:00:00Z".to_string()),
+            ..Default::default()
+        };
+        let season_item = MediaItem {
+            id: "sea-2".to_string(),
+            name: "Season 2".to_string(),
+            series_id: Some("ser-99".to_string()),
+            series_name: Some("Solstice".to_string()),
+            kind: MediaItemKind::Season,
+            ..Default::default()
+        };
+        let boxset_item = MediaItem {
+            id: "box-1".to_string(),
+            name: "Trilogy".to_string(),
+            kind: MediaItemKind::BoxSet,
+            ..Default::default()
+        };
+
+        let mut home = HomeScreen::new();
+        let sess_a = AuthSession {
+            server_id: "srv-1".to_string(),
+            user_id: "u-a".to_string(),
+            username: "UserA".to_string(),
+            ..Default::default()
+        };
+        home.set_session(Some(&sess_a));
+        let _ = home.apply_event(&CoreEvent::HomeLoaded {
+            feed: HomeFeed {
+                views: vec![tv_view.clone()],
+                resume: Vec::new(),
+                next_up: Vec::new(),
+                latest_rows: vec![LatestLibraryRow {
+                    view: tv_view,
+                    items: vec![series_item, season_item, boxset_item.clone()],
+                }],
+            },
+        });
+
+        let _ = home.handle_input(&key_down(KeyCode::Down));
+        assert_eq!(home.focused_card_coords(), Some((1, 0)));
+        assert_eq!(
+            home.handle_input(&key_down(KeyCode::Play)).actions,
+            vec![AppAction::StartPlayback {
+                item_id: "ser-99".to_string(),
+                media_source_id: None,
+                start_position_ms: None,
+                audio_stream_index: None,
+                subtitle_stream_index: None,
+            }]
+        );
+
+        let _ = home.handle_input(&key_down(KeyCode::Right));
+        assert_eq!(
+            home.handle_input(&key_down(KeyCode::PlayPause)).actions,
+            vec![AppAction::StartPlayback {
+                item_id: "sea-2".to_string(),
+                media_source_id: None,
+                start_position_ms: None,
+                audio_stream_index: None,
+                subtitle_stream_index: None,
+            }]
+        );
+
+        let _ = home.handle_input(&key_down(KeyCode::Right));
+        let open_box = home.handle_input(&key_down(KeyCode::Ok));
+        assert!(matches!(
+            open_box.actions.as_slice(),
+            [AppAction::OpenLibrary { view }] if view.id == "box-1"
+        ));
+
+        // Switch to Favorites tab and verify live unfavorite removal + reload request.
+        let _ = home.handle_input(&key_down(KeyCode::Up));
+        let _ = home.handle_input(&key_down(KeyCode::Up));
+        let _ = home.handle_input(&key_down(KeyCode::Right));
+        let fav_tab = home.handle_input(&key_down(KeyCode::Ok));
+        assert!(fav_tab.actions.contains(&AppAction::LoadFavorites));
+        let _ = home.apply_event(&CoreEvent::FavoritesLoaded {
+            favorites: SearchResults {
+                collections: vec![boxset_item],
+                ..Default::default()
+            },
+        });
+        assert_eq!(home.shelf_count(), 1);
+        let unfav_actions = home.apply_event(&CoreEvent::ItemUserDataUpdated {
+            item_id: "box-1".to_string(),
+            played: None,
+            favorite: Some(false),
+        });
+        assert_eq!(home.shelf_count(), 0);
+        assert!(unfav_actions.contains(&AppAction::LoadFavorites));
+
+        // Switching user session clears stale shelves and resets active tab to Home.
+        let sess_b = AuthSession {
+            server_id: "srv-1".to_string(),
+            user_id: "u-b".to_string(),
+            username: "UserB".to_string(),
+            ..Default::default()
+        };
+        home.set_session(Some(&sess_b));
+        assert_eq!(home.header().active_tab(), &HeaderTabId::Home);
+        assert_eq!(home.shelf_count(), 0);
     }
 }

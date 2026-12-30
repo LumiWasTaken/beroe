@@ -11,8 +11,8 @@ use beroe_backend::{
     PlayerEvent, RenderMode, VideoPlayerBackend,
 };
 use beroe_models::{
-    AppAction, AuthSession, CoreEvent, ImageType, LibraryQuery, MediaItem, MediaItemKind,
-    PlaybackPlan, PlaybackProgressReport, PlaybackReportEvent, QuickConnectStage,
+    AppAction, AuthSession, CollectionType, CoreEvent, ImageType, LibraryQuery, MediaItem,
+    MediaItemKind, PlaybackPlan, PlaybackProgressReport, PlaybackReportEvent, QuickConnectStage,
     SavedAccountsState, ServerEndpoint, SubtitleDelivery, SubtitleTrackData, UserSettings,
 };
 
@@ -24,7 +24,7 @@ use crate::discovery::{connect_and_verify_server, DEFAULT_DISCOVERY_TIMEOUT};
 use crate::http::ClientIdentity;
 use crate::playback::{
     build_progress_report, subtitle_stream_prefers_native_embed,
-    subtitle_switch_requires_renegotiation, PlaybackRequest, SubtitleSelection,
+    subtitle_switch_requires_renegotiation, PlaybackError, PlaybackRequest, SubtitleSelection,
 };
 use crate::store::ConfigStore;
 use crate::subtitles::fetch_subtitle_track_data;
@@ -487,7 +487,10 @@ impl CoreRuntime {
                     }
                     events.push(CoreEvent::Authenticated { session });
                 }
-                WorkerOutput::AccountsUpdated(state) => self.saved_accounts = state,
+                WorkerOutput::AccountsUpdated(state) => {
+                    self.saved_accounts = state.clone();
+                    events.push(CoreEvent::AccountsUpdated { accounts: state });
+                }
                 WorkerOutput::PlaybackNegotiated {
                     request_id,
                     plan,
@@ -799,8 +802,36 @@ impl CoreRuntime {
             }
             AppAction::OpenLibrary { view } => {
                 if !has_lib_query && !view.id.trim().is_empty() {
+                    let is_folder = matches!(view.collection_type, CollectionType::Folders);
+                    let is_boxset = matches!(
+                        &view.collection_type,
+                        CollectionType::Other(s) if s.eq_ignore_ascii_case("boxset")
+                    );
                     let query = LibraryQuery {
                         parent_id: Some(view.id),
+                        recursive: !(is_folder || is_boxset),
+                        folder_first: is_folder,
+                        ..LibraryQuery::default()
+                    };
+                    self.send_ctrl(ControlCommand::Action(AppAction::QueryLibraryItems {
+                        query,
+                    }));
+                }
+            }
+            AppAction::OpenFilteredLibrary {
+                parent_id,
+                genre,
+                tag,
+                include_item_types,
+                ..
+            } => {
+                if !has_lib_query {
+                    let query = LibraryQuery {
+                        parent_id: parent_id.filter(|s| !s.trim().is_empty()),
+                        include_item_types,
+                        genres: genre.filter(|s| !s.trim().is_empty()).into_iter().collect(),
+                        tags: tag.filter(|s| !s.trim().is_empty()).into_iter().collect(),
+                        recursive: true,
                         ..LibraryQuery::default()
                     };
                     self.send_ctrl(ControlCommand::Action(AppAction::QueryLibraryItems {
@@ -827,6 +858,26 @@ impl CoreRuntime {
                     tag,
                     max_width,
                     max_height,
+                });
+            }
+            AppAction::PlayContainer { item_id } => {
+                self.stop_active_playback(player, None, false);
+                if self.config.shrink_cache_during_playback {
+                    self.client
+                        .cache()
+                        .shrink_to(self.config.playback_ram_cache_floor_bytes);
+                }
+                self.av1_fallback_item_id = None;
+                self.last_position_ms = 0;
+                let request_id = self.next_playback_request_id();
+                self.send_ctrl(ControlCommand::StartPlayback {
+                    request_id,
+                    item_id,
+                    media_source_id: None,
+                    start_position_ms: None,
+                    audio_stream_index: None,
+                    subtitle_selection: SubtitleSelection::Auto,
+                    disable_av1: false,
                 });
             }
             AppAction::StartPlayback {
@@ -960,12 +1011,44 @@ impl CoreRuntime {
                     {
                         if let Some(ref mut a) = self.active_plan {
                             a.selected_subtitle_stream_index = Some(idx);
+                            if let Some(sub) = a.subtitle_tracks.iter().find(|s| s.index == idx) {
+                                a.subtitle_delivery = SubtitleDelivery::Embedded {
+                                    stream_index: idx,
+                                    codec: sub.codec.to_ascii_lowercase(),
+                                    external_url: sub.delivery_url.clone(),
+                                };
+                            }
                         }
                     }
                     Some(idx) => {
                         let _ = player.select_subtitle_track(None);
                         if let Some(ref mut a) = self.active_plan {
                             a.selected_subtitle_stream_index = Some(idx);
+                            if let Some(sub) = a.subtitle_tracks.iter().find(|s| s.index == idx) {
+                                let url = sub.delivery_url.clone().unwrap_or_else(|| {
+                                    self.client
+                                        .playback()
+                                        .subtitle_stream_url(
+                                            &plan.item_id,
+                                            &plan.media_source_id,
+                                            sub,
+                                        )
+                                        .unwrap_or_default()
+                                });
+                                let fmt = if matches!(
+                                    sub.codec.to_ascii_lowercase().as_str(),
+                                    "vtt" | "webvtt"
+                                ) {
+                                    "vtt".to_string()
+                                } else {
+                                    "srt".to_string()
+                                };
+                                a.subtitle_delivery = SubtitleDelivery::ExternalText {
+                                    stream_index: idx,
+                                    url,
+                                    format: fmt,
+                                };
+                            }
                         }
                         self.send_ctrl(ControlCommand::FetchSubtitleTrack {
                             plan: Box::new(plan),
@@ -1044,6 +1127,9 @@ impl CoreRuntime {
                 self.settings = settings.clone();
                 self.send_ctrl(ControlCommand::Action(AppAction::SaveSettings { settings }));
             }
+            AppAction::ClearImageCache => {
+                self.clear_image_cache();
+            }
             AppAction::RequestPlatformTextInput {
                 initial_text,
                 hint,
@@ -1087,7 +1173,7 @@ fn run_image_worker(
             max_height: job.max_height.filter(|&h| h > 0),
             quality,
             format: ImageFormat::Webp,
-            image_index: None,
+            image_index: job.image_type.chapter_index(),
         };
         let decoded = if job.cache_key.starts_with("user:") {
             client
@@ -1203,10 +1289,116 @@ impl ControlWorker {
     fn activate_qc_session(&mut self, session: AuthSession) {
         let _ = self.client.set_session(Some(session.clone()));
         if let Some(store) = self.client.store() {
+            if !session.server_url.trim().is_empty() {
+                let mut ep =
+                    ServerEndpoint::new(session.server_name.clone(), session.server_url.clone());
+                ep.id = (!session.server_id.is_empty()).then(|| session.server_id.clone());
+                let _ = store.upsert_server(ep);
+            }
             let _ = store.save_session(session.clone());
             self.sync_store();
         }
         self.emit_event(CoreEvent::Authenticated { session });
+    }
+
+    fn resolve_container_episode(&self, container: &MediaItem) -> Option<MediaItem> {
+        let uid = self.client.user_id()?;
+        let cat = self.client.catalog();
+        match container.kind {
+            MediaItemKind::Series => {
+                if let Ok(resumes) = cat.get_resume_items(&uid, Some(20)) {
+                    if let Some(ep) = resumes
+                        .into_iter()
+                        .find(|e| e.series_id.as_deref() == Some(container.id.as_str()))
+                    {
+                        return Some(ep);
+                    }
+                }
+                if let Ok(mut next) = cat.get_next_up(&uid, Some(&container.id), Some(1)) {
+                    if let Some(ep) = next.pop() {
+                        return Some(ep);
+                    }
+                }
+                let eps = cat.get_episodes(&uid, &container.id, None).ok()?;
+                eps.iter()
+                    .find(|e| e.is_resumable())
+                    .or_else(|| {
+                        eps.iter()
+                            .find(|e| !e.user_data.played && e.parent_index_number != Some(0))
+                    })
+                    .or_else(|| eps.iter().find(|e| e.parent_index_number != Some(0)))
+                    .or_else(|| eps.first())
+                    .cloned()
+            }
+            MediaItemKind::Season => {
+                let series_id = container
+                    .series_id
+                    .as_deref()
+                    .or(container.parent_id.as_deref())?;
+                let eps = cat
+                    .get_episodes(&uid, series_id, Some(&container.id))
+                    .ok()?;
+                eps.iter()
+                    .find(|e| e.is_resumable())
+                    .or_else(|| eps.iter().find(|e| !e.user_data.played))
+                    .or_else(|| eps.first())
+                    .cloned()
+            }
+            MediaItemKind::BoxSet => {
+                let page = cat
+                    .get_library_items(
+                        &uid,
+                        &LibraryQuery {
+                            parent_id: Some(container.id.clone()),
+                            recursive: false,
+                            ..LibraryQuery::default()
+                        },
+                    )
+                    .ok()?;
+                let picked = page
+                    .items
+                    .iter()
+                    .find(|i| i.is_resumable())
+                    .or_else(|| page.items.iter().find(|i| !i.user_data.played))
+                    .or_else(|| page.items.first())?
+                    .clone();
+                if matches!(picked.kind, MediaItemKind::Series | MediaItemKind::Season) {
+                    self.resolve_container_episode(&picked)
+                } else {
+                    Some(picked)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_adjacent_episode_ids(
+        &self,
+        ep_id: &str,
+        series_id: Option<&str>,
+        parent_index_number: Option<u32>,
+    ) -> (Option<String>, Option<String>) {
+        let (Some(uid), Some(sid)) = (self.client.user_id(), series_id.filter(|s| !s.is_empty()))
+        else {
+            return (None, None);
+        };
+        let Ok(eps) = self.client.catalog().get_episodes(&uid, sid, None) else {
+            return (None, None);
+        };
+        let Some(pos) = eps.iter().position(|e| e.id == ep_id) else {
+            return (None, None);
+        };
+        let is_special = parent_index_number == Some(0);
+        let prev = eps[..pos]
+            .iter()
+            .rev()
+            .find(|e| is_special || e.parent_index_number != Some(0))
+            .map(|e| e.id.clone());
+        let next = eps[pos + 1..]
+            .iter()
+            .find(|e| is_special || e.parent_index_number != Some(0))
+            .map(|e| e.id.clone());
+        (prev, next)
     }
 
     fn negotiate_and_emit(
@@ -1216,7 +1408,41 @@ impl ControlWorker {
         known: Option<MediaItem>,
         disable_av1: bool,
     ) {
-        if let Some(item) = known.or_else(|| self.client.item_detail(&req.item_id).ok()) {
+        let mut resolved_item = known.or_else(|| self.client.item_detail(&req.item_id).ok());
+        if let Some(ref container) = resolved_item {
+            if matches!(
+                container.kind,
+                MediaItemKind::Series | MediaItemKind::Season | MediaItemKind::BoxSet
+            ) {
+                let container_id = container.id.clone();
+                let fallback_series_title = (container.kind == MediaItemKind::Series)
+                    .then(|| container.name.clone())
+                    .or_else(|| container.series_name.clone());
+                match self.resolve_container_episode(container) {
+                    Some(target) => {
+                        req.item_id = target.id.clone();
+                        req.media_source_id = None;
+                        req.item_title = Some(target.name.clone());
+                        req.series_title = target.series_name.clone().or(fallback_series_title);
+                        req.episode_code = target.episode_code();
+                        req.chapters = target.chapters.clone();
+                        if req.start_position_ms.is_none() && target.is_resumable() {
+                            req.start_position_ms = Some(target.resume_position_ms());
+                        }
+                        resolved_item = Some(target);
+                    }
+                    None => {
+                        return self.emit_error(
+                            "playback",
+                            PlaybackError::NoCompatibleStream {
+                                item_id: container_id,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(item) = resolved_item {
             if req.item_title.is_none() {
                 req.item_title = Some(item.name.clone());
             }
@@ -1246,13 +1472,26 @@ impl ControlWorker {
         if disable_av1 {
             codecs = codecs.without_av1();
         }
-        let plan = match self
+        let mut plan = match self
             .client
             .negotiate_playback(&req, &codecs, &audio, &self.settings)
         {
             Ok(p) => p,
             Err(err) => return self.emit_error("playback", err),
         };
+        if let Some(ref ctx) = self.playing_ctx {
+            if ctx.item_id == plan.item_id
+                && (ctx.kind == MediaItemKind::Episode || ctx.series_id.is_some())
+            {
+                let (prev_id, next_id) = self.resolve_adjacent_episode_ids(
+                    &plan.item_id,
+                    ctx.series_id.as_deref(),
+                    ctx.parent_index_number,
+                );
+                plan.prev_episode_id = prev_id;
+                plan.next_episode_id = next_id;
+            }
+        }
         let external_subtitles = match &plan.subtitle_delivery {
             SubtitleDelivery::ExternalText {
                 stream_index,
@@ -1497,6 +1736,17 @@ impl ControlWorker {
                 let parent_id = query.parent_id.clone().unwrap_or_default();
                 self.emit_res("library", self.client.library_items(&query), |page| {
                     CoreEvent::LibraryPageLoaded { parent_id, page }
+                });
+            }
+            AppAction::LoadLibraryFilters {
+                parent_id,
+                include_item_types,
+            } => {
+                let pid_ref = parent_id.as_deref();
+                let res = self.client.library_filters(pid_ref, &include_item_types);
+                self.emit_res("filters", res, |filters| CoreEvent::LibraryFiltersLoaded {
+                    parent_id,
+                    filters,
                 });
             }
             AppAction::OpenItemDetail { item_id } => {
@@ -1779,9 +2029,15 @@ mod tests {
                     ("200 OK", "application/json", br#"{"Items":[{"Id":"ep2","Name":"Episode 2","Type":"Episode","SeriesId":"ser1","SeriesName":"SciFi","ParentIndexNumber":1,"IndexNumber":2}]}"#)
                 } else if path.starts_with("/Shows/ser1/Episodes") {
                     ("200 OK", "application/json", br#"{"Items":[{"Id":"ep1","Name":"Episode 1","Type":"Episode","SeriesId":"ser1","SeriesName":"SciFi","ParentIndexNumber":1,"IndexNumber":1},{"Id":"ep2","Name":"Episode 2","Type":"Episode","SeriesId":"ser1","SeriesName":"SciFi","ParentIndexNumber":1,"IndexNumber":2}]}"#)
-                } else if path.ends_with("/Items/ep1") {
+                } else if path.contains("/Items/ser1") && !path.contains("/PlaybackInfo") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        br#"{"Id":"ser1","Name":"SciFi","Type":"Series"}"#,
+                    )
+                } else if path.contains("/Items/ep1") && !path.contains("/PlaybackInfo") {
                     ("200 OK", "application/json", br#"{"Id":"ep1","Name":"Episode 1","Type":"Episode","SeriesId":"ser1","SeriesName":"SciFi","ParentIndexNumber":1,"IndexNumber":1}"#)
-                } else if path.ends_with("/Items/ep2") {
+                } else if path.contains("/Items/ep2") && !path.contains("/PlaybackInfo") {
                     ("200 OK", "application/json", br#"{"Id":"ep2","Name":"Episode 2","Type":"Episode","SeriesId":"ser1","SeriesName":"SciFi","ParentIndexNumber":1,"IndexNumber":2}"#)
                 } else if path.contains("/PlaybackInfo")
                     && (body.contains("\"av1\"") || body.contains(",av1"))
@@ -1908,6 +2164,20 @@ mod tests {
 
         let (next_ep_plan, _) = wait_for_plan(&mut runtime, &mut player, AppAction::PlaybackEnded);
         assert_eq!(next_ep_plan.item_id, "ep2");
+        assert_eq!(next_ep_plan.prev_episode_id.as_deref(), Some("ep1"));
+
+        let (container_plan, _) = wait_for_plan(
+            &mut runtime,
+            &mut player,
+            AppAction::StartPlayback {
+                item_id: "ser1".into(),
+                media_source_id: None,
+                start_position_ms: None,
+                audio_stream_index: None,
+                subtitle_stream_index: None,
+            },
+        );
+        assert_eq!(container_plan.item_id, "ep2");
         runtime.shutdown();
 
         let requests = server_log.lock().unwrap().clone();

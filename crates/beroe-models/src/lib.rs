@@ -15,14 +15,16 @@ pub use auth::{
 };
 pub use media::{
     CardAspect, ChapterInfo, CollectionType, HomeFeed, ImageType, ItemDetailBundle, ItemFilter,
-    LatestLibraryRow, LibraryQuery, LibraryView, MediaItem, MediaItemKind, MediaProtocol,
-    MediaSourceInfo, MediaStream, MediaStreamType, PaginatedItems, PersonCredit, PersonRoleKind,
-    SearchResults, SortField, SortOrder, UserItemData,
+    LatestLibraryRow, LibraryFilters, LibraryQuery, LibraryView, MediaItem, MediaItemKind,
+    MediaProtocol, MediaSourceInfo, MediaStream, MediaStreamType, PaginatedItems, PersonCredit,
+    PersonRoleKind, SearchResults, SortField, SortOrder, UserItemData,
 };
 pub use playback::{
-    ms_to_ticks, ticks_to_ms, MediaSegment, MediaSegmentType, MediaTransportProtocol, PlayMethod,
-    PlaybackPlan, PlaybackProgressReport, PlaybackReportEvent, SegmentSkipAction, SubtitleCue,
-    SubtitleDelivery, SubtitleTrackData, TICKS_PER_MS, TICKS_PER_SECOND,
+    canonical_language_code, languages_match, ms_to_ticks, select_preferred_audio_stream,
+    select_preferred_subtitle_stream, ticks_to_ms, MediaSegment, MediaSegmentType,
+    MediaTransportProtocol, PlayMethod, PlaybackPlan, PlaybackProgressReport, PlaybackReportEvent,
+    SegmentSkipAction, SubtitleCue, SubtitleDelivery, SubtitleTrackData, TICKS_PER_MS,
+    TICKS_PER_SECOND,
 };
 pub use serde_helpers::{
     deserialize_non_negative_opt_u16, deserialize_non_negative_opt_u32,
@@ -453,5 +455,72 @@ mod tests {
         assert_send_sync::<PlaybackPlan>();
         assert_send_sync::<PlaybackProgressReport>();
         assert_send_sync::<UserSettings>();
+    }
+
+    #[test]
+    fn detail_metadata_chapter_image_and_version_helpers_work() {
+        let raw = r#"{
+            "Id": "ser-10",
+            "Name": "Iron Fortress",
+            "OriginalTitle": "Koutetsujou",
+            "Type": "Series",
+            "ProductionYear": 2015,
+            "EndDate": "2016-06-30T00:00:00.0000000Z",
+            "Status": "Ended",
+            "AirDays": ["Thursday"],
+            "AirTime": "24:55",
+            "Tags": ["Steampunk", "Trains"],
+            "ProductionLocations": ["Japan"],
+            "LocalTrailerCount": 1,
+            "SpecialFeatureCount": 2,
+            "People": [
+                {"Id": "p1", "Name": "Ichiro Okouchi", "Type": "Writer"},
+                {"Id": "p2", "Name": "Tetsuro Araki", "Type": "Director"}
+            ],
+            "Chapters": [
+                {"Name": "Cold Open", "StartPositionTicks": 0, "ImageTag": "ch0"},
+                {"Name": "Opening", "StartPositionTicks": 950000000, "ImageTag": "ch1"}
+            ],
+            "MediaSources": [
+                {
+                    "Id": "ms-bd",
+                    "Name": "BluRay",
+                    "Container": "matroska,webm",
+                    "MediaStreams": [
+                        {"Index": 0, "Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160, "VideoRangeType": "HDR10"}
+                    ]
+                }
+            ]
+        }"#;
+        let item: MediaItem = serde_json::from_str(raw).unwrap();
+        assert_eq!(item.year_range_label().as_deref(), Some("2015 - 2016"));
+        assert_eq!(item.air_schedule_label().as_deref(), Some("Thursday 24:55"));
+        assert_eq!(item.tags, vec!["Steampunk", "Trains"]);
+        assert_eq!(item.production_locations, vec!["Japan"]);
+        assert_eq!(item.local_trailer_count, Some(1));
+        assert_eq!(item.special_feature_count, Some(2));
+        assert_eq!(item.writers().len(), 1);
+        assert_eq!(item.directors().len(), 1);
+        assert!(item.is_playable_container());
+        assert_eq!(
+            item.media_sources[0].display_label(),
+            "BluRay - 4K - HDR10 - HEVC - MKV"
+        );
+        assert_eq!(item.chapters[1].image_type(), ImageType::Chapter(1));
+        assert_eq!(ImageType::Chapter(1).as_path_segment(), "Chapter");
+        assert_eq!(ImageType::Chapter(1).chapter_index(), Some(1));
+        assert_eq!(item.chapters[1].formatted_timestamp(), "01:35");
+
+        let boxset = MediaItem {
+            id: "bx-1".to_string(),
+            name: "Movie Trilogy".to_string(),
+            kind: MediaItemKind::BoxSet,
+            child_count: Some(3),
+            ..Default::default()
+        };
+        assert!(boxset.is_browsable_container());
+        let view = boxset.to_library_view();
+        assert_eq!(view.id, "bx-1");
+        assert_eq!(view.child_count, Some(3));
     }
 }

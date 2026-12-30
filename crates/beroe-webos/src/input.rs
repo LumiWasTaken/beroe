@@ -80,6 +80,7 @@ const XF86XK_BACK: i32 = 0x1008_FF26;
 const XF86XK_AUDIO_PAUSE: i32 = 0x1008_FF31;
 const XF86XK_AUDIO_REWIND: i32 = 0x1008_FF3E;
 const XF86XK_AUDIO_FORWARD: i32 = 0x1008_FF97;
+const XF86XK_SUBTITLE: i32 = 0x1008_FF9A;
 const XF86XK_RED: i32 = 0x1008_FFA3;
 const XF86XK_GREEN: i32 = 0x1008_FFA4;
 const XF86XK_YELLOW: i32 = 0x1008_FFA5;
@@ -145,11 +146,11 @@ pub const fn translate_sdl_scancode(scancode: i32) -> Option<KeyCode> {
         SDL_SCANCODE_WEBOS_YELLOW => Some(KeyCode::Yellow),
         SDL_SCANCODE_WEBOS_BLUE => Some(KeyCode::Blue),
 
-        SDL_SCANCODE_PAGEUP | SDL_SCANCODE_WEBOS_CHANNEL_UP | SDL_SCANCODE_WEBOS_IR_CH_UP => {
-            Some(KeyCode::PageUp)
-        }
-        SDL_SCANCODE_PAGEDOWN | SDL_SCANCODE_WEBOS_CHANNEL_DOWN | SDL_SCANCODE_WEBOS_IR_CH_DOWN => {
-            Some(KeyCode::PageDown)
+        SDL_SCANCODE_PAGEUP => Some(KeyCode::PageUp),
+        SDL_SCANCODE_PAGEDOWN => Some(KeyCode::PageDown),
+        SDL_SCANCODE_WEBOS_CHANNEL_UP | SDL_SCANCODE_WEBOS_IR_CH_UP => Some(KeyCode::ChannelUp),
+        SDL_SCANCODE_WEBOS_CHANNEL_DOWN | SDL_SCANCODE_WEBOS_IR_CH_DOWN => {
+            Some(KeyCode::ChannelDown)
         }
 
         SDL_SCANCODE_0 | SDL_SCANCODE_KP_0 => Some(KeyCode::Digit0),
@@ -193,6 +194,7 @@ pub const fn translate_sdl_keycode(sym: i32) -> Option<KeyCode> {
         XF86XK_AUDIO_FORWARD => return Some(KeyCode::FastForward),
         XF86XK_AUDIO_NEXT => return Some(KeyCode::NextTrack),
         XF86XK_AUDIO_PREV => return Some(KeyCode::PreviousTrack),
+        XF86XK_SUBTITLE => return Some(KeyCode::Subtitles),
         XF86XK_RED => return Some(KeyCode::Red),
         XF86XK_GREEN => return Some(KeyCode::Green),
         XF86XK_YELLOW => return Some(KeyCode::Yellow),
@@ -357,18 +359,18 @@ impl WebOsInputTranslator {
         &mut self,
         wheel_x: i32,
         wheel_y: i32,
-        flipped: bool,
+        _flipped: bool,
     ) -> Option<InputEvent> {
         if wheel_x == 0 && wheel_y == 0 {
             return None;
         }
         self.idle_tracker.record_activity();
-        let sign = if flipped { -1.0 } else { 1.0 };
+        // SDL2 already negates wheel values when direction == SDL_MOUSEWHEEL_FLIPPED.
         Some(InputEvent::PointerWheel {
             x: self.last_pointer_x,
             y: self.last_pointer_y,
-            delta_x: (wheel_x as f32) * sign,
-            delta_y: (wheel_y as f32) * sign,
+            delta_x: wheel_x as f32,
+            delta_y: wheel_y as f32,
         })
     }
 
@@ -397,7 +399,8 @@ mod tests {
     use beroe_backend::{
         WEBOS_KEY_BACK, WEBOS_KEY_BLUE, WEBOS_KEY_FAST_FORWARD, WEBOS_KEY_GREEN, WEBOS_KEY_INFO,
         WEBOS_KEY_OK, WEBOS_KEY_PAUSE, WEBOS_KEY_PLAY, WEBOS_KEY_PLAY_PAUSE, WEBOS_KEY_RED,
-        WEBOS_KEY_REWIND, WEBOS_KEY_STOP, WEBOS_KEY_YELLOW,
+        WEBOS_KEY_REWIND, WEBOS_KEY_STOP, WEBOS_KEY_SUBTITLES, WEBOS_KEY_TV_CHANNEL_DOWN,
+        WEBOS_KEY_TV_CHANNEL_UP, WEBOS_KEY_YELLOW,
     };
 
     use super::*;
@@ -443,7 +446,21 @@ mod tests {
             (SDL_SCANCODE_WEBOS_YELLOW, 0, KeyCode::Yellow),
             (0, WEBOS_KEY_BLUE as i32, KeyCode::Blue),
             (SDL_SCANCODE_WEBOS_BLUE, 0, KeyCode::Blue),
+            (0, WEBOS_KEY_TV_CHANNEL_UP as i32, KeyCode::ChannelUp),
+            (SDL_SCANCODE_WEBOS_CHANNEL_UP, 0, KeyCode::ChannelUp),
+            (SDL_SCANCODE_WEBOS_IR_CH_UP, 0, KeyCode::ChannelUp),
+            (0, WEBOS_KEY_TV_CHANNEL_DOWN as i32, KeyCode::ChannelDown),
+            (SDL_SCANCODE_WEBOS_CHANNEL_DOWN, 0, KeyCode::ChannelDown),
+            (SDL_SCANCODE_WEBOS_IR_CH_DOWN, 0, KeyCode::ChannelDown),
             (0, WEBOS_KEY_INFO as i32, KeyCode::Info),
+            (0, 0x0100_0000 | (WEBOS_KEY_INFO as i32), KeyCode::Info),
+            (0, WEBOS_KEY_SUBTITLES as i32, KeyCode::Subtitles),
+            (
+                0,
+                0x0100_0000 | (WEBOS_KEY_SUBTITLES as i32),
+                KeyCode::Subtitles,
+            ),
+            (0, XF86XK_SUBTITLE, KeyCode::Subtitles),
         ];
         for (sc, sym, expected) in cases {
             assert_eq!(translate_sdl_key(sc, sym), Some(expected));
@@ -477,8 +494,8 @@ mod tests {
             Some(InputEvent::PointerWheel {
                 x: 420.0,
                 y: 305.0,
-                delta_x: -0.0,
-                delta_y: 1.0
+                delta_x: 0.0,
+                delta_y: -1.0
             })
         );
 

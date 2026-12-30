@@ -368,6 +368,10 @@ fn main() -> ExitCode {
                 CoreEvent::ImageDecoded { bitmap } => {
                     let _ = ui.enqueue_decoded_image(bitmap);
                 }
+                CoreEvent::SignedOut => {
+                    ui.clear_textures();
+                    ui.apply_event(&CoreEvent::SignedOut);
+                }
                 other => ui.apply_event(&other),
             }
         }
@@ -378,14 +382,19 @@ fn main() -> ExitCode {
                     recoverable: true,
                     ..
                 }
-            ) && runtime
-                .active_plan()
-                .and_then(|p| p.video_codec.as_deref())
-                .is_some_and(|c| c.eq_ignore_ascii_case("av1"))
-            {
+            ) && runtime.active_plan().is_some_and(|p| {
+                p.allow_av1_fallback
+                    && p.video_codec
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("av1"))
+            }) {
                 services.set_av1_disabled(true);
             }
             ui.apply_player_event(pev);
+        }
+        if !ui.pending_actions().is_empty() {
+            let follow_up = ui.take_actions();
+            runtime.submit_actions(follow_up, &mut player);
         }
 
         let text_active_after = ui.is_text_input_active();

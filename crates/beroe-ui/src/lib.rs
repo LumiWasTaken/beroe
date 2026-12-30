@@ -7,9 +7,9 @@ use beroe_backend::{
     InputEvent, KeyCode, PlayerEvent, PointerButton, PointerIdleTracker, RenderMode, VideoRect,
 };
 use beroe_models::{
-    AppAction, AuthSession, CoreEvent, DecodedImageBitmap, DecodedImageFormat, HomeFeed,
-    ItemDetailBundle, LibraryView, PlaybackPlan, SavedAccountsState, SearchResults, ServerEndpoint,
-    SubtitleTrackData, UserSettings,
+    AppAction, AuthSession, CollectionType, CoreEvent, DecodedImageBitmap, DecodedImageFormat,
+    HomeFeed, ItemDetailBundle, LibraryQuery, LibraryView, MediaItemKind, PlaybackPlan,
+    SavedAccountsState, SearchResults, ServerEndpoint, SubtitleTrackData, UserSettings,
 };
 
 pub mod render;
@@ -42,7 +42,7 @@ use screens::keyboard::{
 use screens::{
     DetailFocusSnapshot, DetailNavSignal, HeaderTabId, HomeFocusSnapshot, HomeNavSignal,
     LibraryFocusSnapshot, LibraryNavSignal, PlayerNavSignal, SearchFocusSnapshot, SearchNavSignal,
-    SettingsNavSignal,
+    SettingsNavSignal, SEARCH_DEBOUNCE_SEC,
 };
 
 pub type GlRenderer = UiRenderer;
@@ -143,12 +143,39 @@ impl RouteEntry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UserMenuItem {
+    SwitchUser,
+    SwitchServer,
+    Settings,
+    SignOut,
+}
+
+impl UserMenuItem {
+    const ALL: [Self; 4] = [
+        Self::SwitchUser,
+        Self::SwitchServer,
+        Self::Settings,
+        Self::SignOut,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::SwitchUser => "Switch User",
+            Self::SwitchServer => "Switch Server",
+            Self::Settings => "Settings",
+            Self::SignOut => "Sign Out",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum RouterSignal {
     Back,
     Home { favorites: bool },
     Search,
     Settings { focus_row: Option<SettingsRowId> },
+    UserMenu,
     ExitPrompt,
 }
 
@@ -157,9 +184,7 @@ impl From<HomeNavSignal> for RouterSignal {
         match s {
             HomeNavSignal::OpenSearch => Self::Search,
             HomeNavSignal::OpenSettings => Self::Settings { focus_row: None },
-            HomeNavSignal::OpenUserMenu => Self::Settings {
-                focus_row: Some(SettingsRowId::SwitchUser),
-            },
+            HomeNavSignal::OpenUserMenu => Self::UserMenu,
             HomeNavSignal::RequestExitPrompt => Self::ExitPrompt,
         }
     }
@@ -174,9 +199,7 @@ impl From<LibraryNavSignal> for RouterSignal {
             },
             LibraryNavSignal::OpenSearch => Self::Search,
             LibraryNavSignal::OpenSettings => Self::Settings { focus_row: None },
-            LibraryNavSignal::OpenUserMenu => Self::Settings {
-                focus_row: Some(SettingsRowId::SwitchUser),
-            },
+            LibraryNavSignal::OpenUserMenu => Self::UserMenu,
         }
     }
 }
@@ -190,9 +213,7 @@ impl From<DetailNavSignal> for RouterSignal {
             },
             DetailNavSignal::OpenSearch => Self::Search,
             DetailNavSignal::OpenSettings => Self::Settings { focus_row: None },
-            DetailNavSignal::OpenUserMenu => Self::Settings {
-                focus_row: Some(SettingsRowId::SwitchUser),
-            },
+            DetailNavSignal::OpenUserMenu => Self::UserMenu,
         }
     }
 }
@@ -205,9 +226,7 @@ impl From<SearchNavSignal> for RouterSignal {
                 favorites: favorites_tab,
             },
             SearchNavSignal::OpenSettings => Self::Settings { focus_row: None },
-            SearchNavSignal::OpenUserMenu => Self::Settings {
-                focus_row: Some(SettingsRowId::SwitchUser),
-            },
+            SearchNavSignal::OpenUserMenu => Self::UserMenu,
         }
     }
 }
@@ -220,12 +239,14 @@ impl From<PlayerNavSignal> for RouterSignal {
 
 impl From<SettingsNavSignal> for RouterSignal {
     fn from(s: SettingsNavSignal) -> Self {
+        #[allow(unreachable_patterns, clippy::match_wildcard_for_single_variants)]
         match s {
             SettingsNavSignal::NavigateBack => Self::Back,
             SettingsNavSignal::JumpToHome { favorites_tab } => Self::Home {
                 favorites: favorites_tab,
             },
             SettingsNavSignal::OpenSearch => Self::Search,
+            _ => Self::UserMenu,
         }
     }
 }
@@ -712,6 +733,9 @@ pub struct UiApp {
     video_rect: Option<VideoRect>,
     pending_frame_dt: f32,
     onboarding_busy: bool,
+    user_menu_open: bool,
+    user_menu_index: usize,
+    user_menu_anims: [f32; 4],
     exit_prompt_open: bool,
     exit_confirm_focused: bool,
     exit_cancel_anim: f32,
@@ -744,6 +768,9 @@ impl UiApp {
             video_rect: None,
             pending_frame_dt: 0.0,
             onboarding_busy: false,
+            user_menu_open: false,
+            user_menu_index: 0,
+            user_menu_anims: [1.0, 0.0, 0.0, 0.0],
             exit_prompt_open: false,
             exit_confirm_focused: false,
             exit_cancel_anim: 1.0,
@@ -801,6 +828,17 @@ impl UiApp {
 
     pub const fn is_exit_prompt_open(&self) -> bool {
         self.exit_prompt_open
+    }
+
+    pub const fn is_user_menu_open(&self) -> bool {
+        self.user_menu_open
+    }
+
+    pub fn open_user_menu(&mut self) {
+        self.exit_prompt_open = false;
+        self.user_menu_open = true;
+        self.user_menu_index = 0;
+        self.user_menu_anims = [1.0, 0.0, 0.0, 0.0];
     }
 
     pub fn is_text_input_active(&self) -> bool {
@@ -931,6 +969,7 @@ impl UiApp {
 
     pub fn set_session(&mut self, session: Option<AuthSession>) {
         self.exit_prompt_open = false;
+        self.user_menu_open = false;
         self.clear_routes_stopping_player();
         self.in_flight_images.clear();
         self.session = session;
@@ -953,14 +992,105 @@ impl UiApp {
 
     pub fn open_library(&mut self, view: LibraryView) {
         if !view.id.is_empty()
-            && self
-                .active_library()
-                .is_some_and(|lib| lib.view().id == view.id)
+            && self.active_library().is_some_and(|lib| {
+                lib.view().id == view.id
+                    && lib.query().genres.is_empty()
+                    && lib.query().tags.is_empty()
+            })
         {
             return;
         }
+        let is_folder = matches!(view.collection_type, CollectionType::Folders);
+        let is_boxset = matches!(
+            &view.collection_type,
+            CollectionType::Other(s) if s.eq_ignore_ascii_case("boxset")
+        );
+        let mut screen = LibraryScreen::new(view.clone());
+        screen.set_session(self.session.as_ref());
+        if (is_folder || is_boxset)
+            && (screen.query().recursive
+                || !screen.query().include_item_types.is_empty()
+                || screen.query().folder_first != is_folder)
+        {
+            let mut snap = screen.capture_snapshot();
+            snap.query.parent_id = (!view.id.trim().is_empty()).then(|| view.id.clone());
+            snap.query.include_item_types.clear();
+            snap.query.recursive = false;
+            snap.query.folder_first = is_folder;
+            screen.restore_snapshot(&snap);
+        }
+        let actions = screen.initial_load_actions();
+        self.push_route(RouteEntry::Library {
+            screen: Box::new(screen),
+            saved_focus: None,
+        });
+        self.enqueue_actions(actions);
+    }
+
+    pub fn open_filtered_library(
+        &mut self,
+        parent_id: Option<String>,
+        title: String,
+        genre: Option<String>,
+        tag: Option<String>,
+        include_item_types: Vec<MediaItemKind>,
+    ) {
+        let clean_parent = parent_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let genres: Vec<String> = genre
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .into_iter()
+            .collect();
+        let tags: Vec<String> = tag
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .into_iter()
+            .collect();
+        if self.active_library().is_some_and(|lib| {
+            lib.query().parent_id == clean_parent
+                && lib.query().genres == genres
+                && lib.query().tags == tags
+                && lib.query().include_item_types == include_item_types
+        }) {
+            return;
+        }
+        let display_title = if !title.trim().is_empty() {
+            title.trim().to_string()
+        } else {
+            genres
+                .first()
+                .or_else(|| tags.first())
+                .cloned()
+                .unwrap_or_else(|| "Library".to_string())
+        };
+        let collection_type = match include_item_types.as_slice() {
+            [MediaItemKind::Movie] => CollectionType::Movies,
+            [MediaItemKind::Series] => CollectionType::TvShows,
+            [MediaItemKind::BoxSet] => CollectionType::BoxSets,
+            [MediaItemKind::Episode] => CollectionType::HomeVideos,
+            _ => CollectionType::Mixed,
+        };
+        let view = LibraryView {
+            id: clean_parent.clone().unwrap_or_default(),
+            name: display_title,
+            collection_type,
+            ..Default::default()
+        };
         let mut screen = LibraryScreen::new(view);
         screen.set_session(self.session.as_ref());
+        let mut snap = screen.capture_snapshot();
+        snap.query = LibraryQuery {
+            parent_id: clean_parent,
+            include_item_types,
+            genres,
+            tags,
+            recursive: true,
+            limit: snap.query.limit,
+            ..LibraryQuery::default()
+        };
+        screen.restore_snapshot(&snap);
         let actions = screen.initial_load_actions();
         self.push_route(RouteEntry::Library {
             screen: Box::new(screen),
@@ -1068,7 +1198,8 @@ impl UiApp {
             CoreEvent::ServersDiscovered { .. }
             | CoreEvent::ServerConnected { .. }
             | CoreEvent::PublicUsersLoaded { .. }
-            | CoreEvent::QuickConnectUpdated { .. } => {
+            | CoreEvent::QuickConnectUpdated { .. }
+            | CoreEvent::AccountsUpdated { .. } => {
                 self.onboarding_busy = false;
                 let actions = self.onboarding.apply_event(event);
                 self.enqueue_actions(actions);
@@ -1102,6 +1233,21 @@ impl UiApp {
                 self.enqueue_actions(actions);
             }
             CoreEvent::ItemDetailLoaded { detail } => {
+                if detail.item.is_browsable_container()
+                    && !detail.item.id.is_empty()
+                    && self.session.is_some()
+                    && !self.has_player_route()
+                {
+                    if self
+                        .active_detail()
+                        .is_some_and(|d| d.item_id() == detail.item.id || d.item_id().is_empty())
+                    {
+                        let _ = self.route_stack.pop();
+                        self.restore_top_snapshot();
+                    }
+                    self.open_library(detail.item.to_library_view());
+                    return;
+                }
                 let (mut matched, mut actions) = (false, Vec::new());
                 for entry in &mut self.route_stack {
                     if let RouteEntry::Detail { screen, .. } = entry {
@@ -1125,7 +1271,39 @@ impl UiApp {
             } => {
                 self.open_player((**plan).clone(), external_subtitles.clone());
             }
-            CoreEvent::LibraryPageLoaded { .. }
+            CoreEvent::LibraryPageLoaded { page, .. } => {
+                let mut actions = Vec::new();
+                for entry in &mut self.route_stack {
+                    if let RouteEntry::Library { screen, .. } = entry {
+                        let was_empty = screen.total_item_count() == 0;
+                        actions.extend(screen.apply_event(event));
+                        if was_empty && page.start_index == 0 && screen.total_item_count() > 0 {
+                            let snap = screen.capture_snapshot();
+                            screen.restore_snapshot(&snap);
+                        }
+                    } else {
+                        match entry {
+                            RouteEntry::Detail { screen, .. } => {
+                                actions.extend(screen.apply_event(event))
+                            }
+                            RouteEntry::Search { screen, .. } => {
+                                actions.extend(screen.apply_event(event))
+                            }
+                            RouteEntry::Player { screen } => {
+                                actions.extend(screen.apply_event(event))
+                            }
+                            RouteEntry::Settings { screen } => {
+                                actions.extend(screen.apply_event(event))
+                            }
+                            RouteEntry::Onboarding
+                            | RouteEntry::Home { .. }
+                            | RouteEntry::Library { .. } => {}
+                        }
+                    }
+                }
+                self.enqueue_actions(actions);
+            }
+            CoreEvent::LibraryFiltersLoaded { .. }
             | CoreEvent::SeasonsLoaded { .. }
             | CoreEvent::SeasonEpisodesLoaded { .. }
             | CoreEvent::SearchResultsLoaded { .. }
@@ -1259,6 +1437,10 @@ impl UiApp {
             self.handle_exit_prompt_input(ev);
             return;
         }
+        if self.user_menu_open {
+            self.handle_user_menu_input(ev);
+            return;
+        }
 
         let (actions, sig) = match self.route_stack.last_mut() {
             None | Some(RouteEntry::Onboarding) => (self.onboarding.handle_input(ev), None),
@@ -1328,6 +1510,11 @@ impl UiApp {
             self.exit_confirm_anim =
                 step_focus_progress(self.exit_confirm_anim, self.exit_confirm_focused, dt);
         }
+        if self.user_menu_open {
+            for (i, anim) in self.user_menu_anims.iter_mut().enumerate() {
+                *anim = step_focus_progress(*anim, i == self.user_menu_index, dt);
+            }
+        }
         let actions = match self.route_stack.last_mut() {
             None | Some(RouteEntry::Onboarding) => self.onboarding.tick(dt),
             Some(RouteEntry::Home { .. }) => self.home.tick(dt),
@@ -1345,6 +1532,9 @@ impl UiApp {
             &self.route_stack,
             &self.onboarding,
             &self.home,
+            self.session.as_ref(),
+            self.user_menu_open,
+            &self.user_menu_anims,
             self.exit_prompt_open,
             self.exit_cancel_anim,
             self.exit_confirm_anim,
@@ -1382,6 +1572,9 @@ impl UiApp {
                 &self.route_stack,
                 &self.onboarding,
                 &self.home,
+                self.session.as_ref(),
+                self.user_menu_open,
+                &self.user_menu_anims,
                 self.exit_prompt_open,
                 self.exit_cancel_anim,
                 self.exit_confirm_anim,
@@ -1437,6 +1630,11 @@ impl UiApp {
             (self.exit_cancel_anim - c_tgt).abs() > 0.005
                 || (self.exit_confirm_anim - (1.0 - c_tgt)).abs() > 0.005
         };
+        let user_menu_anim = self.user_menu_open
+            && self.user_menu_anims.iter().enumerate().any(|(i, &v)| {
+                let tgt = if i == self.user_menu_index { 1.0 } else { 0.0 };
+                (v - tgt).abs() > 0.005
+            });
         let screen_active = match self.route_stack.last() {
             None | Some(RouteEntry::Onboarding) => {
                 let s: &OnboardingScreen = &self.onboarding;
@@ -1467,7 +1665,7 @@ impl UiApp {
             }
             Some(RouteEntry::Player { .. }) => true,
         };
-        screen_active || exit_anim
+        screen_active || exit_anim || user_menu_anim
     }
 
     pub fn has_visual_activity(&self) -> bool {
@@ -1501,6 +1699,9 @@ impl UiApp {
         route_stack: &[RouteEntry],
         onboarding: &OnboardingScreen,
         home: &HomeScreen,
+        session: Option<&AuthSession>,
+        user_menu_open: bool,
+        user_menu_anims: &[f32; 4],
         exit_open: bool,
         cancel_anim: f32,
         confirm_anim: f32,
@@ -1518,6 +1719,9 @@ impl UiApp {
             Some(RouteEntry::Detail { screen, .. }) => screen.render(canvas),
             Some(RouteEntry::Player { screen }) => screen.render(canvas),
             Some(RouteEntry::Settings { screen }) => screen.render(canvas),
+        }
+        if user_menu_open {
+            Self::render_user_menu(canvas, session, user_menu_anims);
         }
         if exit_open {
             Self::render_exit_prompt(canvas, cancel_anim, confirm_anim);
@@ -1537,7 +1741,9 @@ impl UiApp {
             RouterSignal::Home { favorites } => self.jump_to_home(favorites),
             RouterSignal::Search => self.open_search(),
             RouterSignal::Settings { focus_row } => self.open_settings_at(focus_row),
+            RouterSignal::UserMenu => self.open_user_menu(),
             RouterSignal::ExitPrompt => {
+                self.user_menu_open = false;
                 self.exit_prompt_open = true;
                 self.exit_confirm_focused = false;
                 self.exit_cancel_anim = 1.0;
@@ -1565,6 +1771,7 @@ impl UiApp {
     }
 
     fn pop_route_internal(&mut self, stop_player: bool) -> bool {
+        self.user_menu_open = false;
         if self.route_stack.len() <= 1 {
             return false;
         }
@@ -1676,6 +1883,7 @@ impl UiApp {
 
     fn push_route(&mut self, next: RouteEntry) {
         self.exit_prompt_open = false;
+        self.user_menu_open = false;
         self.save_top_snapshot();
 
         if self.route_stack.len() > 1 {
@@ -1688,7 +1896,13 @@ impl UiApp {
                     (
                         RouteEntry::Library { screen: a, .. },
                         RouteEntry::Library { screen: b, .. },
-                    ) => !b.view().id.is_empty() && a.view().id == b.view().id,
+                    ) => {
+                        !b.view().id.is_empty()
+                            && a.view().id == b.view().id
+                            && a.query().genres == b.query().genres
+                            && a.query().tags == b.query().tags
+                            && a.query().include_item_types == b.query().include_item_types
+                    }
                     (
                         RouteEntry::Detail { screen: a, .. },
                         RouteEntry::Detail { screen: b, .. },
@@ -1764,6 +1978,7 @@ impl UiApp {
 
     fn jump_to_home(&mut self, favorites_tab: bool) {
         self.exit_prompt_open = false;
+        self.user_menu_open = false;
         self.clear_routes_stopping_player();
         self.route_stack
             .push(RouteEntry::Home { saved_focus: None });
@@ -1787,6 +2002,7 @@ impl UiApp {
 
     fn reset_to_onboarding(&mut self, step: OnboardingStep) {
         self.exit_prompt_open = false;
+        self.user_menu_open = false;
         self.clear_routes_stopping_player();
         self.in_flight_images.clear();
         self.session = None;
@@ -1804,12 +2020,40 @@ impl UiApp {
                     self.push_action(action);
                     self.open_library(v);
                 }
+                AppAction::OpenFilteredLibrary {
+                    parent_id,
+                    title,
+                    genre,
+                    tag,
+                    include_item_types,
+                } => {
+                    let (pid, ttl, g, t, kinds) = (
+                        parent_id.clone(),
+                        title.clone(),
+                        genre.clone(),
+                        tag.clone(),
+                        include_item_types.clone(),
+                    );
+                    self.push_action(action);
+                    self.open_filtered_library(pid, ttl, g, t, kinds);
+                }
                 AppAction::OpenItemDetail { item_id } => {
                     let id = item_id.clone();
                     self.push_detail_screen(&id);
                     self.push_action(action);
                 }
-                AppAction::StartPlayback { .. } => {
+                AppAction::Search { query } => {
+                    if self.active_screen() != ScreenId::Search {
+                        let q = query.clone();
+                        self.open_search();
+                        if let Some(search) = self.active_search_mut() {
+                            search.set_query(&q);
+                            let _ = search.tick(SEARCH_DEBOUNCE_SEC + 0.05);
+                        }
+                    }
+                    self.push_action(action);
+                }
+                AppAction::StartPlayback { .. } | AppAction::PlayContainer { .. } => {
                     self.push_placeholder_player();
                     self.push_action(action);
                 }
@@ -1817,40 +2061,46 @@ impl UiApp {
                     self.set_settings(settings.clone());
                     self.push_action(action);
                 }
+                AppAction::ClearImageCache => {
+                    self.clear_textures();
+                    self.push_action(action);
+                }
                 AppAction::SwitchUser => {
                     let step = self.account_exit_step();
                     self.reset_to_onboarding(step);
                     self.push_action(action);
                     if let Some(srv) = self.onboarding.active_server() {
-                        if self.onboarding.public_users().is_empty() {
-                            self.push_action(AppAction::LoadPublicUsers {
-                                server_url: srv.base_url.clone(),
-                            });
-                        }
-                    } else if self.onboarding.server_cards().is_empty() {
+                        self.push_action(AppAction::LoadPublicUsers {
+                            server_url: srv.base_url.clone(),
+                        });
+                    } else {
+                        self.onboarding.set_discovering(true);
                         self.push_action(AppAction::DiscoverServers);
                     }
                 }
                 AppAction::SwitchServer => {
+                    self.clear_textures();
                     self.reset_to_onboarding(OnboardingStep::ServerSelect);
+                    self.onboarding.set_discovering(true);
                     self.push_action(action);
-                    if self.onboarding.server_cards().is_empty() {
-                        self.push_action(AppAction::DiscoverServers);
-                    }
+                    self.push_action(AppAction::DiscoverServers);
                 }
                 AppAction::SignOut => {
                     let step = self.account_exit_step();
+                    self.clear_textures();
                     self.reset_to_onboarding(step);
                     self.push_action(action);
                     if let Some(srv) = self.onboarding.active_server() {
-                        if step == OnboardingStep::PublicUsers
-                            && self.onboarding.public_users().is_empty()
-                        {
+                        if step == OnboardingStep::PublicUsers {
                             self.push_action(AppAction::LoadPublicUsers {
                                 server_url: srv.base_url.clone(),
                             });
+                        } else {
+                            self.onboarding.set_discovering(true);
+                            self.push_action(AppAction::DiscoverServers);
                         }
-                    } else if self.onboarding.server_cards().is_empty() {
+                    } else {
+                        self.onboarding.set_discovering(true);
                         self.push_action(AppAction::DiscoverServers);
                     }
                 }
@@ -1925,6 +2175,209 @@ impl UiApp {
         }
         if !names.is_empty() {
             self.cached_suggestions = names;
+        }
+    }
+
+    fn user_menu_rects() -> (UiRect, [UiRect; 4]) {
+        let panel = UiRect::new(LOGICAL_WIDTH - 64.0 - 384.0, 92.0, 384.0, 344.0);
+        let first_y = panel.y + 98.0;
+        let rows = std::array::from_fn(|i| {
+            UiRect::new(
+                panel.x + 18.0,
+                first_y + (i as f32) * 56.0,
+                panel.w - 36.0,
+                48.0,
+            )
+        });
+        (panel, rows)
+    }
+
+    fn activate_user_menu_item(&mut self, item: UserMenuItem) {
+        self.user_menu_open = false;
+        match item {
+            UserMenuItem::SwitchUser => self.process_screen_actions(vec![AppAction::SwitchUser]),
+            UserMenuItem::SwitchServer => {
+                self.process_screen_actions(vec![AppAction::SwitchServer])
+            }
+            UserMenuItem::Settings => self.open_settings_at(None),
+            UserMenuItem::SignOut => self.process_screen_actions(vec![AppAction::SignOut]),
+        }
+    }
+
+    fn handle_user_menu_input(&mut self, event: &InputEvent) {
+        let (panel, rows) = Self::user_menu_rects();
+        match event {
+            InputEvent::KeyDown { key, .. } => match key {
+                KeyCode::Back | KeyCode::Menu => self.user_menu_open = false,
+                KeyCode::Up => {
+                    self.user_menu_index = self.user_menu_index.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    if self.user_menu_index + 1 < UserMenuItem::ALL.len() {
+                        self.user_menu_index += 1;
+                    }
+                }
+                KeyCode::Home => self.jump_to_home(false),
+                KeyCode::Search => {
+                    self.user_menu_open = false;
+                    self.open_search();
+                }
+                KeyCode::Ok => {
+                    let chosen = UserMenuItem::ALL[self.user_menu_index.min(3)];
+                    self.activate_user_menu_item(chosen);
+                }
+                _ => {}
+            },
+            InputEvent::PointerMove { x, y, .. } => {
+                if let Some(i) = rows.iter().position(|r| r.contains(*x, *y)) {
+                    self.user_menu_index = i;
+                }
+            }
+            InputEvent::PointerDown {
+                x,
+                y,
+                button: PointerButton::Primary,
+            } => {
+                if let Some(i) = rows.iter().position(|r| r.contains(*x, *y)) {
+                    self.user_menu_index = i;
+                    self.activate_user_menu_item(UserMenuItem::ALL[i]);
+                } else if !panel.contains(*x, *y) {
+                    self.user_menu_open = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn session_avatar_cache_key(session: &AuthSession) -> Option<String> {
+        let uid = session.user_id.trim();
+        let tag = session.primary_image_tag.as_deref().map(str::trim)?;
+        if uid.is_empty() || tag.is_empty() {
+            return None;
+        }
+        let scope = if !session.server_id.trim().is_empty() {
+            Some(session.server_id.trim())
+        } else {
+            let url = session.server_url.trim().trim_end_matches('/');
+            (!url.is_empty()).then_some(url)
+        };
+        match scope {
+            Some(sc) => Some(format!("user:{sc}:{uid}:Primary:{tag}:w96")),
+            None => Some(format!("user:{uid}:Primary:{tag}:w96")),
+        }
+    }
+
+    fn render_user_menu(
+        canvas: &mut dyn ScreenCanvas,
+        session: Option<&AuthSession>,
+        anims: &[f32; 4],
+    ) {
+        let (panel, rows) = Self::user_menu_rects();
+        canvas.draw_quad(
+            UiRect::new(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT),
+            QuadStyle::solid(UiColor::rgba(10, 12, 16, 148), 0.0),
+        );
+        canvas.draw_quad(
+            panel,
+            QuadStyle::solid(TvColors::BG_PAPER, 14.0)
+                .with_border(1.5, TvColors::DIVIDER)
+                .with_shadow(18.0, TvColors::CARD_SHADOW),
+        );
+
+        let username = session
+            .map(|s| s.username.trim())
+            .filter(|u| !u.is_empty())
+            .unwrap_or("User");
+        let server_label = session
+            .and_then(|s| {
+                let n = s.server_name.trim();
+                if !n.is_empty() {
+                    Some(n)
+                } else {
+                    let u = s.server_url.trim();
+                    (!u.is_empty()).then_some(u)
+                }
+            })
+            .unwrap_or("Connected Server");
+
+        let avatar_box = UiRect::new(panel.x + 22.0, panel.y + 18.0, 50.0, 50.0);
+        let drew_avatar = session
+            .and_then(Self::session_avatar_cache_key)
+            .is_some_and(|key| canvas.draw_image(avatar_box, &key, 25.0, 1.0));
+        if !drew_avatar {
+            canvas.draw_quad(
+                avatar_box,
+                QuadStyle::solid(TvColors::ACCENT.with_alpha(0.22), 25.0)
+                    .with_border(1.5, TvColors::ACCENT.with_alpha(0.65)),
+            );
+            let mut initial = String::with_capacity(4);
+            if let Some(ch) = username.chars().next() {
+                for up in ch.to_uppercase() {
+                    initial.push(up);
+                }
+            }
+            if initial.is_empty() {
+                initial.push('U');
+            }
+            let (ax, _) = avatar_box.center();
+            canvas.draw_text(
+                (ax, avatar_box.y + 12.0),
+                &initial,
+                TextStyle::new(21.0, TvColors::TEXT_PRIMARY, CanvasFontWeight::Bold)
+                    .with_align(CanvasTextAlign::Center),
+            );
+        }
+
+        let text_x = avatar_box.right() + 14.0;
+        let text_max_w = panel.right() - 22.0 - text_x;
+        canvas.draw_text(
+            (text_x, panel.y + 19.0),
+            username,
+            TextStyle::new(20.5, TvColors::TEXT_PRIMARY, CanvasFontWeight::Bold)
+                .with_max_width(text_max_w),
+        );
+        canvas.draw_text(
+            (text_x, panel.y + 46.0),
+            server_label,
+            TextStyle::new(15.0, TvColors::TEXT_SECONDARY, CanvasFontWeight::Regular)
+                .with_max_width(text_max_w),
+        );
+        canvas.draw_quad(
+            UiRect::new(panel.x + 18.0, panel.y + 82.0, panel.w - 36.0, 1.0),
+            QuadStyle::solid(TvColors::DIVIDER, 0.0),
+        );
+
+        for (i, item) in UserMenuItem::ALL.iter().copied().enumerate() {
+            let rect = rows[i];
+            let p = anims[i].clamp(0.0, 1.0);
+            let is_sign_out = item == UserMenuItem::SignOut;
+            let accent = if is_sign_out {
+                TvColors::ERROR_MAIN
+            } else {
+                TvColors::ACCENT
+            };
+            let fill = UiColor::TRANSPARENT.lerp(accent.with_alpha(0.20), p);
+            let mut style = QuadStyle::solid(fill, 10.0);
+            if p > 0.02 {
+                style = style.with_border(2.0, accent.with_alpha(p));
+            }
+            canvas.draw_quad(rect, style);
+
+            let text_col = if is_sign_out {
+                TvColors::ERROR_MAIN.lerp(TvColors::TEXT_PRIMARY, p * 0.35)
+            } else {
+                TvColors::TEXT_SECONDARY.lerp(TvColors::TEXT_PRIMARY, 0.45 + p * 0.55)
+            };
+            let weight = if p > 0.5 {
+                CanvasFontWeight::Bold
+            } else {
+                CanvasFontWeight::Medium
+            };
+            canvas.draw_text(
+                (rect.x + 18.0, rect.y + 12.0),
+                item.label(),
+                TextStyle::new(18.5, text_col, weight).with_max_width(rect.w - 36.0),
+            );
         }
     }
 
@@ -2061,5 +2514,147 @@ mod tests {
         assert!((fitted_wide.x - 420.0).abs() < 1e-4);
         assert!((fitted_wide.w - 560.0).abs() < 1e-4);
         assert!((fitted_wide.h - 70.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn router_handles_user_menu_filtered_library_and_container_drilldown() {
+        use beroe_models::MediaItem;
+
+        let mut app = UiApp::new_headless(UserSettings::default_tv()).expect("headless ui");
+        app.set_session(Some(AuthSession {
+            server_id: "srv-1".to_string(),
+            server_url: "https://media.example.org".to_string(),
+            server_name: "Media Server".to_string(),
+            user_id: "usr-1".to_string(),
+            username: "Viewer".to_string(),
+            ..Default::default()
+        }));
+        let _ = app.take_actions();
+
+        app.open_library(LibraryView {
+            id: "lib-anime".to_string(),
+            name: "Anime".to_string(),
+            collection_type: CollectionType::TvShows,
+            ..Default::default()
+        });
+        let _ = app.take_actions();
+
+        app.process_screen_actions(vec![AppAction::OpenFilteredLibrary {
+            parent_id: Some("lib-anime".to_string()),
+            title: "Fantasy".to_string(),
+            genre: Some("Fantasy".to_string()),
+            tag: Some("Magic".to_string()),
+            include_item_types: vec![MediaItemKind::Series],
+        }]);
+        assert_eq!(
+            app.screen_stack(),
+            vec![ScreenId::Home, ScreenId::Library, ScreenId::Library]
+        );
+        assert_eq!(
+            app.active_library().map(|l| l.query().genres.clone()),
+            Some(vec!["Fantasy".to_string()])
+        );
+        assert_eq!(
+            app.active_library().map(|l| l.query().tags.clone()),
+            Some(vec!["Magic".to_string()])
+        );
+        assert!(app.navigate_back());
+        assert_eq!(
+            app.active_library().map(|l| l.view().name.as_str()),
+            Some("Anime")
+        );
+
+        let boxset = MediaItem {
+            id: "box-1".to_string(),
+            name: "Film Collection".to_string(),
+            kind: MediaItemKind::BoxSet,
+            ..Default::default()
+        };
+        app.process_screen_actions(vec![AppAction::OpenLibrary {
+            view: boxset.to_library_view(),
+        }]);
+        assert_eq!(
+            app.active_library()
+                .and_then(|l| l.query().parent_id.as_deref()),
+            Some("box-1")
+        );
+        assert_eq!(
+            app.active_library().map(|l| l.query().recursive),
+            Some(false)
+        );
+
+        app.process_screen_actions(vec![AppAction::OpenItemDetail {
+            item_id: "person-7".to_string(),
+        }]);
+        app.apply_event(&CoreEvent::ItemDetailLoaded {
+            detail: Box::new(ItemDetailBundle {
+                item: MediaItem {
+                    id: "person-7".to_string(),
+                    name: "Voice Actor".to_string(),
+                    kind: MediaItemKind::Person,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        });
+        assert_eq!(app.active_screen(), ScreenId::Detail);
+        assert_eq!(
+            app.active_detail().map(DetailScreen::item_id),
+            Some("person-7")
+        );
+
+        app.process_screen_actions(vec![AppAction::OpenItemDetail {
+            item_id: "box-2".to_string(),
+        }]);
+        app.apply_event(&CoreEvent::ItemDetailLoaded {
+            detail: Box::new(ItemDetailBundle {
+                item: MediaItem {
+                    id: "box-2".to_string(),
+                    name: "Sci-Fi Anthology".to_string(),
+                    kind: MediaItemKind::BoxSet,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        });
+        assert_eq!(app.active_screen(), ScreenId::Library);
+        assert_eq!(
+            app.active_library()
+                .and_then(|l| l.query().parent_id.as_deref()),
+            Some("box-2")
+        );
+
+        app.open_user_menu();
+        assert!(app.is_user_menu_open());
+        app.handle_input(InputEvent::KeyDown {
+            key: KeyCode::Back,
+            repeat: false,
+        });
+        assert!(!app.is_user_menu_open());
+
+        app.open_user_menu();
+        app.handle_input(InputEvent::KeyDown {
+            key: KeyCode::Down,
+            repeat: false,
+        });
+        app.handle_input(InputEvent::KeyDown {
+            key: KeyCode::Down,
+            repeat: false,
+        });
+        app.handle_input(InputEvent::KeyDown {
+            key: KeyCode::Ok,
+            repeat: false,
+        });
+        assert!(!app.is_user_menu_open());
+        assert_eq!(app.active_screen(), ScreenId::Settings);
+
+        app.open_user_menu();
+        app.handle_input(InputEvent::KeyDown {
+            key: KeyCode::Ok,
+            repeat: false,
+        });
+        assert_eq!(app.active_screen(), ScreenId::Onboarding);
+        assert!(app.take_actions().contains(&AppAction::SwitchUser));
+        app.destroy();
     }
 }

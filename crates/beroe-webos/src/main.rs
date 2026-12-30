@@ -317,11 +317,14 @@ fn main() -> ExitCode {
         ui.tick(dt_sec);
 
         let actions = ui.take_actions();
-        if actions
-            .iter()
-            .any(|a| matches!(a, AppAction::StartPlayback { .. }))
-        {
+        if actions.iter().any(|a| {
+            matches!(
+                a,
+                AppAction::StartPlayback { .. } | AppAction::PlayContainer { .. }
+            )
+        }) {
             trim_ui_textures(&mut ui, PLAYBACK_TEXTURE_FLOOR_BYTES);
+            runtime.clear_ram_image_cache();
         }
         let step = runtime.step(actions, &mut player);
 
@@ -364,11 +367,14 @@ fn main() -> ExitCode {
 
         if !ui.pending_actions().is_empty() {
             let follow_up = ui.take_actions();
-            if follow_up
-                .iter()
-                .any(|a| matches!(a, AppAction::StartPlayback { .. }))
-            {
+            if follow_up.iter().any(|a| {
+                matches!(
+                    a,
+                    AppAction::StartPlayback { .. } | AppAction::PlayContainer { .. }
+                )
+            }) {
                 trim_ui_textures(&mut ui, PLAYBACK_TEXTURE_FLOOR_BYTES);
+                runtime.clear_ram_image_cache();
             }
             runtime.submit_actions(follow_up, &mut player);
         }

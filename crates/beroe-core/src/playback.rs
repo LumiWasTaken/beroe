@@ -6,7 +6,7 @@ use beroe_models::{
     deserialize_non_negative_u64, ms_to_ticks, null_to_default, ticks_to_ms, BurnSubtitlesMode,
     ChapterInfo, MediaItem, MediaProtocol, MediaSegment, MediaSegmentType, MediaSourceInfo,
     MediaStream, MediaTransportProtocol, PlayMethod, PlaybackPlan, PlaybackProgressReport,
-    PlaybackReportEvent, SubtitleDelivery, SubtitleSelectionMode, UserSettings,
+    PlaybackReportEvent, SubtitleDelivery, UserSettings,
 };
 use serde::{Deserialize, Serialize};
 
@@ -181,6 +181,7 @@ fn classify_subtitle_strategy(
             SubtitleStrategy::NativeEmbedAndExternal
         }
         BurnSubtitlesMode::OnlyImageFormats => SubtitleStrategy::ExternalText,
+        BurnSubtitlesMode::Auto if is_image => SubtitleStrategy::ServerBurnIn,
         BurnSubtitlesMode::Auto if is_plain => SubtitleStrategy::ExternalText,
         BurnSubtitlesMode::Auto if codecs.supports_native_complex_subtitles => {
             SubtitleStrategy::NativeEmbedAndExternal
@@ -195,17 +196,15 @@ pub fn subtitle_stream_requires_burn_in(
     codecs: &CodecCapabilities,
     settings: &UserSettings,
 ) -> bool {
-    if plan.play_method == PlayMethod::Transcode
-        && settings.always_burn_in_subtitle_when_transcoding
-    {
-        return true;
-    }
     plan.subtitle_tracks
         .iter()
         .find(|s| s.index == stream_index)
         .is_some_and(|sub| {
-            classify_subtitle_strategy(&sub.codec, codecs, settings)
-                == SubtitleStrategy::ServerBurnIn
+            let strategy = classify_subtitle_strategy(&sub.codec, codecs, settings);
+            strategy == SubtitleStrategy::ServerBurnIn
+                || (plan.play_method == PlayMethod::Transcode
+                    && settings.always_burn_in_subtitle_when_transcoding
+                    && !sub.is_plain_text_subtitle())
         })
 }
 
@@ -969,12 +968,18 @@ impl PlaybackApi {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            let resolved = self.http.endpoint_url(rel)?;
-            return Ok(append_api_key_if_same_origin(
-                &base_url,
-                &resolved,
-                token.as_deref(),
-            ));
+            let url_path = rel.split(['?', '#']).next().unwrap_or(rel);
+            let is_text_url = stream.is_plain_text_subtitle()
+                || url_path.to_ascii_lowercase().ends_with(".srt")
+                || url_path.to_ascii_lowercase().ends_with(".vtt");
+            if is_text_url {
+                let resolved = self.http.endpoint_url(rel)?;
+                return Ok(append_api_key_if_same_origin(
+                    &base_url,
+                    &resolved,
+                    token.as_deref(),
+                ));
+            }
         }
         let ext = normalized_text_subtitle_ext(&stream.codec);
         let path = format!(
@@ -1186,7 +1191,8 @@ impl PlaybackApi {
                 if strategy_burn_in
                     || url_subtitle_encode
                     || (play_method == PlayMethod::Transcode
-                        && settings.always_burn_in_subtitle_when_transcoding) =>
+                        && settings.always_burn_in_subtitle_when_transcoding
+                        && !sub.is_plain_text_subtitle()) =>
             {
                 SubtitleDelivery::ServerBurnIn {
                     stream_index: sub.index,
@@ -1290,9 +1296,12 @@ impl PlaybackApi {
             width,
             height,
             video_range_type,
+            source_bitrate_bps: ms.bitrate,
             max_bitrate_bps: max_bitrate,
             start_position_ms: request.start_position_ms.unwrap_or(0),
             duration_ms: ms.run_time_ticks.map(ticks_to_ms),
+            prev_episode_id: None,
+            next_episode_id: None,
             selected_audio_stream_index: selected_audio,
             selected_subtitle_stream_index: selected_subtitle,
             subtitle_delivery,
@@ -1494,31 +1503,7 @@ fn select_audio_track(
     requested: Option<u32>,
     settings: &UserSettings,
 ) -> Option<u32> {
-    let audios = ms.audio_streams();
-    if let Some(idx) = requested.filter(|&i| audios.iter().any(|s| s.index == i)) {
-        return Some(idx);
-    }
-    if let Some(pref) = settings
-        .preferred_audio_language
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        if let Some(hit) = audios
-            .iter()
-            .find(|s| s.is_default && languages_match(s.language.as_deref(), pref))
-            .or_else(|| {
-                audios
-                    .iter()
-                    .find(|s| languages_match(s.language.as_deref(), pref))
-            })
-        {
-            return Some(hit.index);
-        }
-    }
-    ms.default_audio_stream_index
-        .filter(|&i| audios.iter().any(|s| s.index == i))
-        .or_else(|| audios.iter().find(|s| s.is_default).map(|s| s.index))
-        .or_else(|| audios.first().map(|s| s.index))
+    ms.select_audio_stream_index(requested, settings)
 }
 
 fn select_subtitle_track(
@@ -1527,86 +1512,14 @@ fn select_subtitle_track(
     chosen_audio: Option<u32>,
     settings: &UserSettings,
 ) -> Option<u32> {
-    let subs = ms.subtitle_streams();
     match selection {
-        SubtitleSelection::Off => return None,
-        SubtitleSelection::Track(idx) => return subs.iter().any(|s| s.index == idx).then_some(idx),
-        SubtitleSelection::Auto => {}
-    }
-    let pref = settings
-        .preferred_subtitle_language
-        .as_deref()
-        .filter(|s| !s.trim().is_empty());
-    let matches_pref = |s: &&MediaStream| match pref {
-        Some(l) => languages_match(s.language.as_deref(), l),
-        None => true,
-    };
-
-    match settings.subtitle_mode {
-        SubtitleSelectionMode::None => None,
-        SubtitleSelectionMode::OnlyForced => subs
+        SubtitleSelection::Off => None,
+        SubtitleSelection::Track(idx) => ms
+            .subtitle_streams()
             .iter()
-            .find(|s| s.is_forced && matches_pref(s))
-            .map(|s| s.index),
-        SubtitleSelectionMode::Always => pref
-            .and_then(|l| {
-                subs.iter()
-                    .find(|s| !s.is_forced && languages_match(s.language.as_deref(), l))
-                    .or_else(|| {
-                        subs.iter()
-                            .find(|s| languages_match(s.language.as_deref(), l))
-                    })
-                    .map(|s| s.index)
-            })
-            .or(ms.default_subtitle_stream_index)
-            .or_else(|| subs.iter().find(|s| s.is_default).map(|s| s.index)),
-        SubtitleSelectionMode::Smart => {
-            let audio_lang = chosen_audio
-                .and_then(|idx| find_stream(ms, idx))
-                .and_then(|s| s.language.as_deref());
-            let want_audio = settings.preferred_audio_language.as_deref().or(pref);
-            if want_audio.is_some_and(|w| !languages_match(audio_lang, w)) {
-                pref.and_then(|l| {
-                    subs.iter()
-                        .find(|s| languages_match(s.language.as_deref(), l))
-                        .map(|s| s.index)
-                })
-                .or(ms.default_subtitle_stream_index)
-            } else {
-                subs.iter()
-                    .find(|s| s.is_forced && matches_pref(s))
-                    .map(|s| s.index)
-            }
-        }
-        SubtitleSelectionMode::Default => ms
-            .default_subtitle_stream_index
-            .filter(|&i| subs.iter().any(|s| s.index == i))
-            .or_else(|| {
-                subs.iter()
-                    .find(|s| (s.is_default || s.is_forced) && matches_pref(s))
-                    .map(|s| s.index)
-            })
-            .or_else(|| subs.iter().find(|s| s.is_default).map(|s| s.index)),
-    }
-}
-
-fn languages_match(stream_lang: Option<&str>, target: &str) -> bool {
-    stream_lang.is_some_and(|actual| canonical_lang(actual) == canonical_lang(target))
-}
-
-fn canonical_lang(code: &str) -> &str {
-    match code.trim().to_ascii_lowercase().as_str() {
-        "en" | "eng" => "eng",
-        "ja" | "jpn" => "jpn",
-        "de" | "deu" | "ger" => "deu",
-        "fr" | "fra" | "fre" => "fra",
-        "es" | "spa" => "spa",
-        "it" | "ita" => "ita",
-        "pt" | "por" => "por",
-        "zh" | "zho" | "chi" => "zho",
-        "ko" | "kor" => "kor",
-        "ru" | "rus" => "rus",
-        _ => code.trim(),
+            .any(|s| s.index == idx)
+            .then_some(idx),
+        SubtitleSelection::Auto => ms.select_subtitle_stream_index(chosen_audio, settings),
     }
 }
 
@@ -2182,5 +2095,45 @@ mod tests {
             .is_err());
 
         server.join().expect("join mock server");
+    }
+
+    #[test]
+    fn smart_subtitle_mode_picks_full_subs_for_foreign_audio_and_forced_for_matching_audio() {
+        let ms: MediaSourceInfo = serde_json::from_str(
+            r#"{
+                "Id": "ms-smart",
+                "MediaStreams": [
+                    {"Index": 1, "Type": "Audio", "Codec": "aac", "Language": "jpn", "IsDefault": true},
+                    {"Index": 2, "Type": "Audio", "Codec": "aac", "Language": "eng"},
+                    {"Index": 3, "Type": "Subtitle", "Codec": "srt", "Language": "eng", "IsForced": true},
+                    {"Index": 4, "Type": "Subtitle", "Codec": "srt", "Language": "eng", "IsDefault": true},
+                    {"Index": 5, "Type": "Subtitle", "Codec": "srt", "Language": "dut"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let mut settings = UserSettings::default_tv();
+        settings.preferred_audio_language = Some("ja".to_string());
+        settings.preferred_subtitle_language = Some("en".to_string());
+        settings.subtitle_mode = beroe_models::SubtitleSelectionMode::Smart;
+
+        let chosen_jpn = select_audio_track(&ms, None, &settings);
+        assert_eq!(chosen_jpn, Some(1));
+        assert_eq!(
+            select_subtitle_track(&ms, SubtitleSelection::Auto, chosen_jpn, &settings),
+            Some(4)
+        );
+
+        assert_eq!(
+            select_subtitle_track(&ms, SubtitleSelection::Auto, Some(2), &settings),
+            Some(3)
+        );
+
+        settings.preferred_subtitle_language = Some("NLD".to_string());
+        assert_eq!(
+            select_subtitle_track(&ms, SubtitleSelection::Auto, chosen_jpn, &settings),
+            Some(5)
+        );
     }
 }

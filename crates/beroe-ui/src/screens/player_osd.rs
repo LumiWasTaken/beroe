@@ -2,8 +2,8 @@ use beroe_backend::{
     InputEvent, KeyCode, PlayerEvent, PointerButton, PointerIdleTracker, RenderMode, VideoRect,
 };
 use beroe_models::{
-    AppAction, CoreEvent, MediaSegment, PlayMethod, PlaybackPlan, SegmentSkipAction, SubtitleCue,
-    SubtitleDelivery, SubtitleTrackData, UserSettings,
+    AppAction, CoreEvent, MediaSegment, MediaSegmentType, PlayMethod, PlaybackPlan,
+    SegmentSkipAction, SubtitleCue, SubtitleDelivery, SubtitleTrackData, UserSettings,
 };
 
 use crate::render::FrameConfig;
@@ -22,6 +22,9 @@ pub const OSD_SIDE_PADDING: f32 = 64.0;
 
 const MODAL_VISIBLE_ROWS: usize = 7;
 const SCRUB_STEP_MS: i64 = 10_000;
+const SUBTITLE_OFFSET_STEP_MS: i64 = 100;
+const SUBTITLE_OFFSET_LIMIT_MS: i64 = 30_000;
+const AUTO_SKIP_TOAST_SEC: f32 = 2.4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlayerNavSignal {
@@ -37,20 +40,24 @@ pub struct PlayerInputResult {
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportButton {
-    Rewind = 0,
-    PlayPause = 1,
-    FastForward = 2,
-    Chapters = 3,
-    AudioTrack = 4,
-    SubtitleTrack = 5,
-    PlaybackInfo = 6,
+    Previous = 0,
+    Rewind = 1,
+    PlayPause = 2,
+    FastForward = 3,
+    Next = 4,
+    Chapters = 5,
+    AudioTrack = 6,
+    SubtitleTrack = 7,
+    PlaybackInfo = 8,
 }
 
 impl TransportButton {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
+        Self::Previous,
         Self::Rewind,
         Self::PlayPause,
         Self::FastForward,
+        Self::Next,
         Self::Chapters,
         Self::AudioTrack,
         Self::SubtitleTrack,
@@ -80,6 +87,42 @@ pub fn format_hms(ms: u64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3_600, (s % 3_600) / 60, s % 60)
 }
 
+fn format_signed_ms(offset_ms: i64) -> String {
+    if offset_ms > 0 {
+        format!("+{offset_ms} ms")
+    } else {
+        format!("{offset_ms} ms")
+    }
+}
+
+fn auto_skip_toast_label(kind: &MediaSegmentType) -> &'static str {
+    match kind {
+        MediaSegmentType::Intro => "Skipped Intro",
+        MediaSegmentType::Outro => "Skipped Outro",
+        MediaSegmentType::Recap => "Skipped Recap",
+        MediaSegmentType::Preview => "Skipped Preview",
+        MediaSegmentType::Commercial => "Skipped Ad",
+        MediaSegmentType::Unknown(_) => "Skipped Segment",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModalRowAction {
+    AudioStream(u32),
+    SubtitleOff,
+    SubtitleStream(u32),
+    SubtitleOffsetDelta(i64),
+    SubtitleOffsetReset,
+    ChapterSeek(u64),
+}
+
+#[derive(Clone, Debug)]
+struct ModalEntry {
+    label: String,
+    selected: bool,
+    action: ModalRowAction,
+}
+
 #[derive(Clone, Debug)]
 pub struct PlayerOsd {
     plan: Option<PlaybackPlan>,
@@ -104,6 +147,7 @@ pub struct PlayerOsd {
     skip_pill_alpha: f32,
     skip_pill_focus_anim: f32,
     last_skipped_segment_id: Option<String>,
+    auto_skip_toast: Option<(String, f32)>,
     clock_hm: (u8, u8),
     clock_override: Option<(u8, u8)>,
     clock_refresh_sec: f32,
@@ -141,6 +185,7 @@ impl PlayerOsd {
             skip_pill_alpha: 0.0,
             skip_pill_focus_anim: 0.0,
             last_skipped_segment_id: None,
+            auto_skip_toast: None,
             clock_hm: current_24h_clock_hm(),
             clock_override: None,
             clock_refresh_sec: 0.0,
@@ -167,6 +212,7 @@ impl PlayerOsd {
         self.external_subtitles = external_subtitles;
         self.scrub_preview_ms = None;
         self.last_skipped_segment_id = None;
+        self.auto_skip_toast = None;
         self.wake_osd();
     }
 
@@ -204,6 +250,10 @@ impl PlayerOsd {
 
     pub const fn is_buffering(&self) -> bool {
         self.is_buffering
+    }
+
+    pub const fn is_favorite(&self) -> bool {
+        self.is_favorite
     }
 
     pub fn set_buffering(&mut self, buffering: bool) {
@@ -261,8 +311,17 @@ impl PlayerOsd {
             || (self.skip_pill_alpha - seg_tgt).abs() > 0.005
             || (self.modal_anim - modal_tgt).abs() > 0.005
             || (self.skip_pill_focus_anim - pill_focus_tgt).abs() > 0.005
+            || self.auto_skip_toast.is_some()
             || self.is_buffering
             || !self.is_paused
+    }
+
+    pub fn auto_skip_toast_text(&self) -> Option<&str> {
+        self.auto_skip_toast.as_ref().map(|(t, _)| t.as_str())
+    }
+
+    pub const fn subtitle_offset_ms(&self) -> i64 {
+        self.settings.subtitle_appearance.offset_ms
     }
 
     #[inline]
@@ -276,11 +335,10 @@ impl PlayerOsd {
             .filter(|d| *d > 0)
             .map_or(position_ms, |d| position_ms.min(d));
         if self.last_skipped_segment_id.as_ref().is_some_and(|id| {
-            !self
-                .plan
+            self.plan
                 .as_ref()
                 .and_then(|p| p.segments.iter().find(|s| &s.id == id))
-                .is_some_and(|s| s.contains_ms(clamped))
+                .is_none_or(|s| clamped < s.start_ms || clamped >= s.end_ms.saturating_add(2_000))
         }) {
             self.last_skipped_segment_id = None;
         }
@@ -418,6 +476,12 @@ impl PlayerOsd {
             self.clock_refresh_sec = 0.0;
             self.clock_hm = current_24h_clock_hm();
         }
+        if let Some((_, rem)) = &mut self.auto_skip_toast {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                self.auto_skip_toast = None;
+            }
+        }
         if let Some(skip) = self.consume_segment(SegmentSkipAction::AutoSkip) {
             actions.push(skip);
         }
@@ -522,41 +586,41 @@ impl PlayerOsd {
                     .push(self.seek_step_action(key == KeyCode::FastForward));
                 return out;
             }
-            KeyCode::Red | KeyCode::Subtitles => {
-                self.open_modal(OsdModal::SubtitlePicker);
-                return out;
-            }
-            KeyCode::Green => {
-                self.open_modal(OsdModal::AudioPicker);
-                return out;
-            }
-            KeyCode::Yellow => {
-                if let Some(p) = &self.plan {
-                    self.is_favorite = !self.is_favorite;
-                    out.actions.push(AppAction::SetFavorite {
-                        item_id: p.item_id.clone(),
-                        favorite: self.is_favorite,
-                    });
+            KeyCode::Green | KeyCode::Subtitles | KeyCode::Red => {
+                if self.active_modal == OsdModal::SubtitlePicker {
+                    self.active_modal = OsdModal::None;
+                    self.wake_osd();
+                } else {
+                    self.open_modal(OsdModal::SubtitlePicker);
                 }
                 return out;
             }
-            KeyCode::Info | KeyCode::Blue => {
+            KeyCode::Blue => {
+                if self.active_modal == OsdModal::AudioPicker {
+                    self.active_modal = OsdModal::None;
+                    self.wake_osd();
+                } else {
+                    self.open_modal(OsdModal::AudioPicker);
+                }
+                return out;
+            }
+            KeyCode::Info | KeyCode::Yellow => {
                 self.show_nerd_stats = !self.show_nerd_stats;
                 return out;
             }
             KeyCode::NextTrack | KeyCode::PageUp | KeyCode::ChannelUp => {
                 if let Some(skip) = self.consume_segment(SegmentSkipAction::AskToSkip) {
                     out.actions.push(skip);
-                } else if let Some(ch) = self.chapter_jump_action(true) {
+                } else if let Some(act) = self.step_chapter_or_episode(true) {
                     self.wake_osd();
-                    out.actions.push(ch);
+                    out.actions.push(act);
                 }
                 return out;
             }
             KeyCode::PreviousTrack | KeyCode::PageDown | KeyCode::ChannelDown => {
-                if let Some(ch) = self.chapter_jump_action(false) {
+                if let Some(act) = self.step_chapter_or_episode(false) {
                     self.wake_osd();
-                    out.actions.push(ch);
+                    out.actions.push(act);
                 }
                 return out;
             }
@@ -690,11 +754,32 @@ impl PlayerOsd {
                 self.modal_index = (self.modal_index + 1).min(n - 1);
                 self.sync_modal_scroll();
             }
+            KeyCode::Left
+                if self.active_modal == OsdModal::SubtitlePicker
+                    && self.can_adjust_subtitle_offset() =>
+            {
+                out.actions
+                    .push(self.adjust_subtitle_offset(-SUBTITLE_OFFSET_STEP_MS));
+                self.clamp_modal_index();
+            }
+            KeyCode::Right
+                if self.active_modal == OsdModal::SubtitlePicker
+                    && self.can_adjust_subtitle_offset() =>
+            {
+                out.actions
+                    .push(self.adjust_subtitle_offset(SUBTITLE_OFFSET_STEP_MS));
+                self.clamp_modal_index();
+            }
             KeyCode::Ok => {
-                if let Some(a) = self.confirm_modal_selection() {
+                let (action, close_modal) = self.confirm_modal_selection();
+                if let Some(a) = action {
                     out.actions.push(a);
                 }
-                self.active_modal = OsdModal::None;
+                if close_modal {
+                    self.active_modal = OsdModal::None;
+                } else {
+                    self.clamp_modal_index();
+                }
                 self.wake_osd();
             }
             _ => {}
@@ -716,6 +801,11 @@ impl PlayerOsd {
                 self.set_position_ms(t);
                 out.actions.push(AppAction::SeekToMs { position_ms: t });
             }
+            OsdFocusTarget::Transport(TransportButton::Previous) => {
+                if let Some(act) = self.step_chapter_or_episode(false) {
+                    out.actions.push(act);
+                }
+            }
             OsdFocusTarget::Transport(TransportButton::Rewind) => {
                 out.actions.push(self.seek_step_action(false))
             }
@@ -725,6 +815,11 @@ impl PlayerOsd {
             }
             OsdFocusTarget::Transport(TransportButton::FastForward) => {
                 out.actions.push(self.seek_step_action(true))
+            }
+            OsdFocusTarget::Transport(TransportButton::Next) => {
+                if let Some(act) = self.step_chapter_or_episode(true) {
+                    out.actions.push(act);
+                }
             }
             OsdFocusTarget::Transport(TransportButton::Chapters) => {
                 self.open_modal(OsdModal::ChapterPicker)
@@ -761,18 +856,22 @@ impl PlayerOsd {
     fn handle_pointer_click(&mut self, x: f32, y: f32) -> PlayerInputResult {
         let mut out = PlayerInputResult::default();
         if self.active_modal != OsdModal::None {
-            if let Some(row) = self
-                .modal_sheet_rect()
-                .contains(x, y)
-                .then(|| self.modal_row_at(x, y))
-                .flatten()
-            {
-                self.modal_index = row;
-                if let Some(a) = self.confirm_modal_selection() {
-                    out.actions.push(a);
+            if self.modal_sheet_rect().contains(x, y) {
+                if let Some(row) = self.modal_row_at(x, y) {
+                    self.modal_index = row;
+                    let (action, close_modal) = self.confirm_modal_selection();
+                    if let Some(a) = action {
+                        out.actions.push(a);
+                    }
+                    if close_modal {
+                        self.active_modal = OsdModal::None;
+                    } else {
+                        self.clamp_modal_index();
+                    }
                 }
+            } else {
+                self.active_modal = OsdModal::None;
             }
-            self.active_modal = OsdModal::None;
             self.wake_osd();
             return out;
         }
@@ -822,6 +921,8 @@ impl PlayerOsd {
         }
         if self.skip_pill_alpha > 0.005 {
             self.render_skip_pill(canvas, ease_out_cubic(self.skip_pill_alpha));
+        } else if let Some((ref label, rem)) = self.auto_skip_toast {
+            self.render_auto_skip_toast(canvas, label, rem);
         }
         if self.show_nerd_stats {
             self.render_nerd_stats(canvas);
@@ -1081,18 +1182,18 @@ impl PlayerOsd {
                 .filter(|c| c.start_ms() > 0 && c.start_ms() < dur_ms)
             {
                 let col = if ch.start_ms() <= shown_ms {
-                    TvColors::ACCENT
+                    UiColor::rgba(255, 255, 255, 214)
                 } else {
-                    UiColor::rgba(255, 255, 255, 77)
+                    UiColor::rgba(255, 255, 255, 148)
                 };
                 canvas.draw_quad(
                     UiRect::new(
-                        bar_rect.x + bar_rect.w * (ch.start_ms() as f32 / dur_ms as f32) - 1.0,
-                        bar_rect.center().1 - 6.0,
-                        2.0,
-                        12.0,
+                        bar_rect.x + bar_rect.w * (ch.start_ms() as f32 / dur_ms as f32) - 1.5,
+                        bar_rect.center().1 - 7.0,
+                        3.0,
+                        14.0,
                     ),
-                    QuadStyle::solid(col.scale_alpha(alpha), 1.0),
+                    QuadStyle::solid(col.scale_alpha(alpha), 1.5),
                 );
             }
         }
@@ -1187,12 +1288,14 @@ impl PlayerOsd {
         paint_icon_circle(canvas, rect, focused, toggled, alpha);
         let (fg, (cx, cy)) = (icon_fg(focused, toggled).scale_alpha(alpha), rect.center());
         match btn {
+            TransportButton::Previous => paint_skip_track_glyph(canvas, (cx, cy), false, fg),
             TransportButton::Rewind => paint_double_chevron(canvas, (cx, cy), false, fg),
             TransportButton::PlayPause if self.is_paused => {
                 paint_play_triangle(canvas, (cx + 1.5, cy), fg)
             }
             TransportButton::PlayPause => paint_pause_bars(canvas, (cx, cy), fg),
             TransportButton::FastForward => paint_double_chevron(canvas, (cx, cy), true, fg),
+            TransportButton::Next => paint_skip_track_glyph(canvas, (cx, cy), true, fg),
             TransportButton::Chapters => {
                 for dy in [-6.5_f32, 0.0, 6.5] {
                     canvas.draw_quad(
@@ -1254,9 +1357,11 @@ impl PlayerOsd {
                     TextStyle::new(15.0, fg, FontWeight::Bold).with_align(TextAlign::Center),
                 );
             }
-            TransportButton::Rewind
+            TransportButton::Previous
+            | TransportButton::Rewind
             | TransportButton::PlayPause
             | TransportButton::FastForward
+            | TransportButton::Next
             | TransportButton::Chapters => {}
         }
     }
@@ -1307,8 +1412,39 @@ impl PlayerOsd {
         );
     }
 
+    fn render_auto_skip_toast(&self, canvas: &mut dyn ScreenCanvas, label: &str, rem: f32) {
+        let fade = (rem / 0.35).clamp(0.0, 1.0);
+        if fade <= 0.01 {
+            return;
+        }
+        let rect = self.skip_pill_rect();
+        canvas.draw_quad(
+            rect,
+            QuadStyle::solid(UiColor::rgba(24, 24, 28, 218).scale_alpha(fade), 6.0)
+                .with_border(1.5, TvColors::ACCENT.with_alpha(0.68 * fade))
+                .with_shadow(6.0, TvColors::CARD_SHADOW.scale_alpha(fade)),
+        );
+        canvas.draw_text(
+            (rect.center().0, rect.center().1 - 11.0),
+            label,
+            TextStyle::new(
+                17.5,
+                TvColors::TEXT_PRIMARY.scale_alpha(fade),
+                FontWeight::Bold,
+            )
+            .with_align(TextAlign::Center)
+            .with_max_width(rect.w - 24.0),
+        );
+    }
+
     fn render_nerd_stats(&self, canvas: &mut dyn ScreenCanvas) {
-        let panel = UiRect::new(OSD_SIDE_PADDING, 142.0, 560.0, 224.0);
+        let rows = self.nerd_stats_rows();
+        let panel = UiRect::new(
+            OSD_SIDE_PADDING,
+            142.0,
+            600.0,
+            58.0 + rows.len() as f32 * 31.0,
+        );
         canvas.draw_quad(
             panel,
             QuadStyle::solid(UiColor::rgba(16, 16, 16, 222), 8.0)
@@ -1324,8 +1460,8 @@ impl PlayerOsd {
             "Playback Info",
             TextStyle::new(19.0, TvColors::ACCENT, FontWeight::Bold),
         );
-        for (i, (key, val)) in self.nerd_stats_rows().iter().enumerate() {
-            let ry = panel.y + 50.0 + i as f32 * 32.0;
+        for (i, (key, val)) in rows.iter().enumerate() {
+            let ry = panel.y + 50.0 + i as f32 * 31.0;
             canvas.draw_text(
                 (panel.x + 20.0, ry),
                 key,
@@ -1384,7 +1520,7 @@ impl PlayerOsd {
         }
         let end = (self.modal_scroll_row + MODAL_VISIBLE_ROWS).min(entries.len());
         for (vis_slot, idx) in (self.modal_scroll_row..end).enumerate() {
-            let (_, is_sel) = entries[idx];
+            let is_sel = entries[idx].selected;
             let (is_foc, row) = (
                 idx == self.modal_index,
                 UiRect::new(
@@ -1418,8 +1554,17 @@ impl PlayerOsd {
             heading,
             TextStyle::new(24.0, TvColors::TEXT_PRIMARY, FontWeight::Bold),
         );
+        if self.active_modal == OsdModal::SubtitlePicker && self.can_adjust_subtitle_offset() {
+            let off = self.settings.subtitle_appearance.offset_ms;
+            canvas.draw_text(
+                (sheet.right() - 28.0, sheet.y + 26.0),
+                &format!("Offset: {}  (Left/Right)", format_signed_ms(off)),
+                TextStyle::new(15.0, TvColors::TEXT_SECONDARY, FontWeight::Medium)
+                    .with_align(TextAlign::Right),
+            );
+        }
         for (vis_slot, idx) in (self.modal_scroll_row..end).enumerate() {
-            let (ref label, is_sel) = entries[idx];
+            let entry = &entries[idx];
             let (is_foc, row) = (
                 idx == self.modal_index,
                 UiRect::new(
@@ -1436,11 +1581,11 @@ impl PlayerOsd {
             };
             canvas.draw_text(
                 (row.x + 48.0, row.y + 13.0),
-                label,
+                &entry.label,
                 TextStyle::new(
                     18.0,
                     col,
-                    if is_foc || is_sel {
+                    if is_foc || entry.selected {
                         FontWeight::Bold
                     } else {
                         FontWeight::Regular
@@ -1497,12 +1642,18 @@ impl PlayerOsd {
     }
 
     fn consume_segment(&mut self, expected: SegmentSkipAction) -> Option<AppAction> {
-        let (segment_id, target_ms) = self
+        let (segment_id, kind, target_ms) = self
             .unskipped_segment()
             .filter(|(_, act)| *act == expected)
-            .map(|(s, _)| (s.id.clone(), s.end_ms))?;
-        self.last_skipped_segment_id = Some(segment_id.clone());
+            .map(|(s, _)| (s.id.clone(), s.kind.clone(), s.end_ms))?;
         self.set_position_ms(target_ms);
+        self.last_skipped_segment_id = Some(segment_id.clone());
+        if expected == SegmentSkipAction::AutoSkip {
+            self.auto_skip_toast = Some((
+                auto_skip_toast_label(&kind).to_string(),
+                AUTO_SKIP_TOAST_SEC,
+            ));
+        }
         if self.focus == OsdFocusTarget::SkipPill {
             self.focus = OsdFocusTarget::Transport(TransportButton::PlayPause);
         }
@@ -1540,24 +1691,96 @@ impl PlayerOsd {
         );
     }
 
-    fn chapter_jump_action(&mut self, forward: bool) -> Option<AppAction> {
-        let ch = &self.plan.as_ref()?.chapters;
-        if ch.is_empty() {
-            return None;
-        }
-        let position_ms = if forward {
-            ch.iter()
+    fn step_chapter_or_episode(&mut self, forward: bool) -> Option<AppAction> {
+        let plan = self.plan.as_ref()?;
+        if forward {
+            if let Some(position_ms) = plan
+                .chapters
+                .iter()
                 .map(|c| c.start_ms())
-                .find(|&ms| ms > self.position_ms.saturating_add(1_000))?
+                .find(|&ms| ms > self.position_ms.saturating_add(1_000))
+            {
+                self.set_position_ms(position_ms);
+                return Some(AppAction::SeekToMs { position_ms });
+            }
+            if let Some(next_id) = plan.next_episode_id.clone().filter(|id| !id.is_empty()) {
+                return Some(AppAction::StartPlayback {
+                    item_id: next_id,
+                    media_source_id: None,
+                    start_position_ms: Some(0),
+                    audio_stream_index: None,
+                    subtitle_stream_index: None,
+                });
+            }
+            None
         } else {
-            ch.iter()
-                .rev()
-                .map(|c| c.start_ms())
-                .find(|&ms| ms.saturating_add(3_000) < self.position_ms)
-                .unwrap_or(0)
-        };
-        self.set_position_ms(position_ms);
-        Some(AppAction::SeekToMs { position_ms })
+            if !plan.chapters.is_empty() {
+                if let Some(position_ms) = plan
+                    .chapters
+                    .iter()
+                    .rev()
+                    .map(|c| c.start_ms())
+                    .find(|&ms| ms.saturating_add(3_000) < self.position_ms)
+                {
+                    self.set_position_ms(position_ms);
+                    return Some(AppAction::SeekToMs { position_ms });
+                }
+                if self.position_ms > 3_000 {
+                    self.set_position_ms(0);
+                    return Some(AppAction::SeekToMs { position_ms: 0 });
+                }
+            } else if self.position_ms > 3_000 {
+                self.set_position_ms(0);
+                return Some(AppAction::SeekToMs { position_ms: 0 });
+            }
+            if let Some(prev_id) = plan.prev_episode_id.clone().filter(|id| !id.is_empty()) {
+                return Some(AppAction::StartPlayback {
+                    item_id: prev_id,
+                    media_source_id: None,
+                    start_position_ms: Some(0),
+                    audio_stream_index: None,
+                    subtitle_stream_index: None,
+                });
+            }
+            if !plan.chapters.is_empty() || self.position_ms > 0 {
+                self.set_position_ms(0);
+                Some(AppAction::SeekToMs { position_ms: 0 })
+            } else {
+                None
+            }
+        }
+    }
+
+    fn can_adjust_subtitle_offset(&self) -> bool {
+        self.external_subtitles.is_some()
+            || self.plan.as_ref().is_some_and(|p| {
+                matches!(p.subtitle_delivery, SubtitleDelivery::ExternalText { .. })
+                    || (p.selected_subtitle_stream_index.is_some()
+                        && !matches!(
+                            p.subtitle_delivery,
+                            SubtitleDelivery::None | SubtitleDelivery::ServerBurnIn { .. }
+                        ))
+            })
+    }
+
+    fn adjust_subtitle_offset(&mut self, delta_ms: i64) -> AppAction {
+        let next = (self.settings.subtitle_appearance.offset_ms + delta_ms)
+            .clamp(-SUBTITLE_OFFSET_LIMIT_MS, SUBTITLE_OFFSET_LIMIT_MS);
+        self.settings.subtitle_appearance.offset_ms = next;
+        AppAction::SetSubtitleOffsetMs { offset_ms: next }
+    }
+
+    fn clamp_modal_index(&mut self) {
+        let len = self.modal_entries().len();
+        if len == 0 {
+            self.modal_index = 0;
+            self.modal_scroll_row = 0;
+        } else {
+            if self.modal_index >= len {
+                self.modal_index = len - 1;
+            }
+            self.sync_modal_scroll();
+        }
     }
 
     fn chapter_name_at(&self, ms: u64) -> Option<&str> {
@@ -1578,7 +1801,7 @@ impl PlayerOsd {
         self.modal_index = self
             .modal_entries()
             .iter()
-            .position(|(_, sel)| *sel)
+            .position(|e| e.selected)
             .unwrap_or(0);
         self.modal_scroll_row = 0;
         self.sync_modal_scroll();
@@ -1602,13 +1825,17 @@ impl PlayerOsd {
             .map(|(i, _)| i)
     }
 
-    fn modal_entries(&self) -> Vec<(String, bool)> {
+    fn modal_entries(&self) -> Vec<ModalEntry> {
         match self.active_modal {
             OsdModal::None => Vec::new(),
             OsdModal::AudioPicker => self.plan.as_ref().map_or_else(Vec::new, |p| {
                 p.audio_tracks
                     .iter()
-                    .map(|s| (s.label(), p.selected_audio_stream_index == Some(s.index)))
+                    .map(|s| ModalEntry {
+                        label: s.label(),
+                        selected: p.selected_audio_stream_index == Some(s.index),
+                        action: ModalRowAction::AudioStream(s.index),
+                    })
                     .collect()
             }),
             OsdModal::SubtitlePicker => {
@@ -1616,13 +1843,38 @@ impl PlayerOsd {
                     .plan
                     .as_ref()
                     .and_then(|p| p.selected_subtitle_stream_index);
-                let mut rows = vec![("Off".to_string(), active.is_none())];
+                let mut rows = vec![ModalEntry {
+                    label: "Off".to_string(),
+                    selected: active.is_none(),
+                    action: ModalRowAction::SubtitleOff,
+                }];
                 if let Some(p) = &self.plan {
-                    rows.extend(
-                        p.subtitle_tracks
-                            .iter()
-                            .map(|s| (s.label(), active == Some(s.index))),
-                    );
+                    rows.extend(p.subtitle_tracks.iter().map(|s| ModalEntry {
+                        label: s.label(),
+                        selected: active == Some(s.index),
+                        action: ModalRowAction::SubtitleStream(s.index),
+                    }));
+                }
+                if self.can_adjust_subtitle_offset() {
+                    let off = self.settings.subtitle_appearance.offset_ms;
+                    let cur = format_signed_ms(off);
+                    rows.push(ModalEntry {
+                        label: format!("Subtitle Offset -{SUBTITLE_OFFSET_STEP_MS} ms  ({cur})"),
+                        selected: false,
+                        action: ModalRowAction::SubtitleOffsetDelta(-SUBTITLE_OFFSET_STEP_MS),
+                    });
+                    rows.push(ModalEntry {
+                        label: format!("Subtitle Offset +{SUBTITLE_OFFSET_STEP_MS} ms  ({cur})"),
+                        selected: false,
+                        action: ModalRowAction::SubtitleOffsetDelta(SUBTITLE_OFFSET_STEP_MS),
+                    });
+                    if off != 0 {
+                        rows.push(ModalEntry {
+                            label: "Reset Subtitle Offset (0 ms)".to_string(),
+                            selected: false,
+                            action: ModalRowAction::SubtitleOffsetReset,
+                        });
+                    }
                 }
                 rows
             }
@@ -1638,10 +1890,11 @@ impl PlayerOsd {
                             } else {
                                 ch.name.trim().to_string()
                             };
-                            (
-                                format!("{title}  ({})", format_hms(ch.start_ms())),
-                                active_idx == Some(idx),
-                            )
+                            ModalEntry {
+                                label: format!("{title}  ({})", format_hms(ch.start_ms())),
+                                selected: active_idx == Some(idx),
+                                action: ModalRowAction::ChapterSeek(ch.start_ms()),
+                            }
                         })
                         .collect()
                 })
@@ -1649,40 +1902,50 @@ impl PlayerOsd {
         }
     }
 
-    fn confirm_modal_selection(&mut self) -> Option<AppAction> {
-        match self.active_modal {
-            OsdModal::None => None,
-            OsdModal::AudioPicker => {
-                let plan = self.plan.as_mut()?;
-                let i = plan.audio_tracks.get(self.modal_index)?.index;
-                plan.selected_audio_stream_index = Some(i);
-                Some(AppAction::SelectAudioTrack { stream_index: i })
+    fn confirm_modal_selection(&mut self) -> (Option<AppAction>, bool) {
+        let Some(row_action) = self.modal_entries().get(self.modal_index).map(|e| e.action) else {
+            return (None, true);
+        };
+        match row_action {
+            ModalRowAction::AudioStream(stream_index) => {
+                if let Some(plan) = self.plan.as_mut() {
+                    plan.selected_audio_stream_index = Some(stream_index);
+                }
+                (Some(AppAction::SelectAudioTrack { stream_index }), true)
             }
-            OsdModal::SubtitlePicker if self.modal_index == 0 => {
-                let plan = self.plan.as_mut()?;
-                self.external_subtitles = None;
-                plan.selected_subtitle_stream_index = None;
-                plan.subtitle_delivery = SubtitleDelivery::None;
-                Some(AppAction::SelectSubtitleTrack { stream_index: None })
+            ModalRowAction::SubtitleOff => {
+                if let Some(plan) = self.plan.as_mut() {
+                    self.external_subtitles = None;
+                    plan.selected_subtitle_stream_index = None;
+                    plan.subtitle_delivery = SubtitleDelivery::None;
+                }
+                (
+                    Some(AppAction::SelectSubtitleTrack { stream_index: None }),
+                    true,
+                )
             }
-            OsdModal::SubtitlePicker => {
-                let plan = self.plan.as_mut()?;
-                let i = plan.subtitle_tracks.get(self.modal_index - 1)?.index;
-                self.external_subtitles = None;
-                plan.selected_subtitle_stream_index = Some(i);
-                Some(AppAction::SelectSubtitleTrack {
-                    stream_index: Some(i),
-                })
+            ModalRowAction::SubtitleStream(stream_index) => {
+                if let Some(plan) = self.plan.as_mut() {
+                    self.external_subtitles = None;
+                    plan.selected_subtitle_stream_index = Some(stream_index);
+                }
+                (
+                    Some(AppAction::SelectSubtitleTrack {
+                        stream_index: Some(stream_index),
+                    }),
+                    true,
+                )
             }
-            OsdModal::ChapterPicker => {
-                let position_ms = self
-                    .plan
-                    .as_ref()?
-                    .chapters
-                    .get(self.modal_index)?
-                    .start_ms();
+            ModalRowAction::SubtitleOffsetDelta(delta_ms) => {
+                (Some(self.adjust_subtitle_offset(delta_ms)), false)
+            }
+            ModalRowAction::SubtitleOffsetReset => {
+                self.settings.subtitle_appearance.offset_ms = 0;
+                (Some(AppAction::SetSubtitleOffsetMs { offset_ms: 0 }), false)
+            }
+            ModalRowAction::ChapterSeek(position_ms) => {
                 self.set_position_ms(position_ms);
-                Some(AppAction::SeekToMs { position_ms })
+                (Some(AppAction::SeekToMs { position_ms }), true)
             }
         }
     }
@@ -1709,10 +1972,11 @@ impl PlayerOsd {
         Some(format!("Ends at {:02}:{:02}", end / 60, end % 60))
     }
 
-    fn nerd_stats_rows(&self) -> [(&'static str, String); 5] {
+    fn nerd_stats_rows(&self) -> [(&'static str, String); 6] {
         let Some(p) = &self.plan else {
             return [
                 ("Play Method", "Idle".into()),
+                ("Container", "-".into()),
                 ("Video", "-".into()),
                 ("Audio", "-".into()),
                 ("Subtitles", "Off".into()),
@@ -1729,6 +1993,11 @@ impl PlayerOsd {
         } else {
             base_method
         };
+        let container = p
+            .container
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+            .map_or_else(|| "-".to_string(), |c| c.trim().to_ascii_uppercase());
         let res = match (p.width, p.height) {
             (Some(w), Some(h)) => format!("{w}x{h}"),
             _ => "Auto".to_string(),
@@ -1749,7 +2018,7 @@ impl PlayerOsd {
         let audio = p
             .selected_audio_stream_index
             .map_or_else(|| ac.clone(), |i| format!("{ac} (Stream #{i})"));
-        let subs = match &p.subtitle_delivery {
+        let base_subs = match &p.subtitle_delivery {
             SubtitleDelivery::None => "Off".to_string(),
             SubtitleDelivery::ExternalText {
                 stream_index,
@@ -1766,13 +2035,30 @@ impl PlayerOsd {
                 ..
             } => format!("Embedded ({codec}, #{stream_index})"),
         };
-        let bitrate = format!(
-            "Cap {:.1} Mbps  |  Buffer {}%",
-            p.max_bitrate_bps as f64 / 1_000_000.0,
-            (self.buffered_ratio * 100.0).round() as u32
-        );
+        let off_ms = self.settings.subtitle_appearance.offset_ms;
+        let subs = if off_ms != 0
+            && matches!(p.subtitle_delivery, SubtitleDelivery::ExternalText { .. })
+        {
+            format!("{base_subs}  |  Offset {}", format_signed_ms(off_ms))
+        } else {
+            base_subs
+        };
+        let cap_str = if p.max_bitrate_bps == 0 {
+            "Cap Auto".to_string()
+        } else {
+            format!("Cap {:.1} Mbps", p.max_bitrate_bps as f64 / 1_000_000.0)
+        };
+        let buf_pct = (self.buffered_ratio * 100.0).round() as u32;
+        let bitrate = match p.source_bitrate_bps.filter(|&b| b > 0) {
+            Some(src_bps) => format!(
+                "Media {:.1} Mbps  |  {cap_str}  |  Buffer {buf_pct}%",
+                src_bps as f64 / 1_000_000.0
+            ),
+            None => format!("{cap_str}  |  Buffer {buf_pct}%"),
+        };
         [
             ("Play Method", method),
+            ("Container", container),
             ("Video", video),
             ("Audio", audio),
             ("Subtitles", subs),
@@ -1792,11 +2078,13 @@ impl PlayerOsd {
     fn transport_button_rect(&self, btn: TransportButton) -> UiRect {
         let y = LOGICAL_HEIGHT - 96.0;
         let x = match btn {
-            TransportButton::Rewind => OSD_SIDE_PADDING,
+            TransportButton::Previous => OSD_SIDE_PADDING,
+            TransportButton::Rewind => OSD_SIDE_PADDING + 68.0,
             TransportButton::PlayPause => {
-                return UiRect::new(OSD_SIDE_PADDING + 72.0, y, 64.0, 64.0)
+                return UiRect::new(OSD_SIDE_PADDING + 138.0, y, 64.0, 64.0)
             }
-            TransportButton::FastForward => OSD_SIDE_PADDING + 152.0,
+            TransportButton::FastForward => OSD_SIDE_PADDING + 214.0,
+            TransportButton::Next => OSD_SIDE_PADDING + 282.0,
             TransportButton::Chapters => LOGICAL_WIDTH - OSD_SIDE_PADDING - 266.0,
             TransportButton::AudioTrack => LOGICAL_WIDTH - OSD_SIDE_PADDING - 196.0,
             TransportButton::SubtitleTrack => LOGICAL_WIDTH - OSD_SIDE_PADDING - 126.0,
@@ -1997,6 +2285,33 @@ fn paint_pause_bars(canvas: &mut dyn ScreenCanvas, (cx, cy): (f32, f32), color: 
             UiRect::new(cx + dx, cy - 9.0, 5.0, 18.0),
             QuadStyle::solid(color, 1.8),
         );
+    }
+}
+
+fn paint_skip_track_glyph(
+    canvas: &mut dyn ScreenCanvas,
+    (cx, cy): (f32, f32),
+    forward: bool,
+    color: UiColor,
+) {
+    if forward {
+        paint_play_triangle(canvas, (cx - 2.5, cy), color);
+        canvas.draw_quad(
+            UiRect::new(cx + 6.5, cy - 8.5, 3.2, 17.0),
+            QuadStyle::solid(color, 1.4),
+        );
+    } else {
+        canvas.draw_quad(
+            UiRect::new(cx - 9.7, cy - 8.5, 3.2, 17.0),
+            QuadStyle::solid(color, 1.4),
+        );
+        for col in 0..5 {
+            let h = (18.0 - col as f32 * 3.6).max(3.2);
+            canvas.draw_quad(
+                UiRect::new(cx + 6.5 - col as f32 * 3.4, cy - h * 0.5, 3.6, h),
+                QuadStyle::solid(color, 1.4),
+            );
+        }
     }
 }
 
@@ -2201,7 +2516,8 @@ mod tests {
             }]
         );
 
-        let _ = osd.handle_input(&key_down(KeyCode::Green));
+        let _ = osd.handle_input(&key_down(KeyCode::Blue));
+        assert_eq!(osd.active_modal(), OsdModal::AudioPicker);
         let _ = osd.handle_input(&key_down(KeyCode::Down));
         let aud = osd.handle_input(&key_down(KeyCode::Ok));
         assert_eq!(
@@ -2209,8 +2525,9 @@ mod tests {
             vec![AppAction::SelectAudioTrack { stream_index: 4 }]
         );
 
-        // Navigate PlayPause -> FastForward -> Chapters and jump to chapter 2.
+        // Navigate PlayPause -> FastForward -> Next -> Chapters and jump to chapter 2.
         let _ = osd.handle_input(&key_down(KeyCode::Down));
+        let _ = osd.handle_input(&key_down(KeyCode::Right));
         let _ = osd.handle_input(&key_down(KeyCode::Right));
         let _ = osd.handle_input(&key_down(KeyCode::Right));
         assert_eq!(
@@ -2228,7 +2545,14 @@ mod tests {
             }]
         );
 
-        let _ = osd.handle_input(&key_down(KeyCode::Red));
+        let _ = osd.handle_input(&key_down(KeyCode::Green));
+        assert_eq!(osd.active_modal(), OsdModal::SubtitlePicker);
+        let off_plus = osd.handle_input(&key_down(KeyCode::Right));
+        assert_eq!(
+            off_plus.actions,
+            vec![AppAction::SetSubtitleOffsetMs { offset_ms: 100 }]
+        );
+        assert_eq!(osd.subtitle_offset_ms(), 100);
         let _ = osd.handle_input(&key_down(KeyCode::Up));
         let sub = osd.handle_input(&key_down(KeyCode::Ok));
         assert_eq!(
@@ -2237,7 +2561,8 @@ mod tests {
         );
         assert!(osd.active_subtitle_cues().is_empty());
 
-        let _ = osd.handle_input(&key_down(KeyCode::Info));
+        let _ = osd.handle_input(&key_down(KeyCode::Yellow));
+        assert!(osd.is_nerd_stats_visible());
         osd.set_position_ms(1_350_000);
         let _ = osd.tick(0.25);
         let mut canvas = DrawCommandList::new();
@@ -2250,6 +2575,72 @@ mod tests {
             .commands()
             .iter()
             .any(|c| matches!(c, DrawCommand::Text { text, .. } if text == "Playback Info")));
+    }
+
+    #[test]
+    fn auto_skip_deduplicates_stale_ticks_shows_toast_and_steps_adjacent_episodes() {
+        let mut settings = UserSettings::default_tv();
+        settings.segment_actions.intro = SegmentSkipAction::AutoSkip;
+        let mut plan = sample_plan();
+        plan.container = Some("mkv".into());
+        plan.source_bitrate_bps = Some(24_500_000);
+        plan.prev_episode_id = Some("ep-41".into());
+        plan.next_episode_id = Some("ep-43".into());
+
+        let mut osd = PlayerOsd::from_plan(plan, Some(sample_subtitles()), &settings);
+        let first = osd.apply_player_event(&PlayerEvent::PositionUpdated {
+            position_ms: 16_000,
+        });
+        assert_eq!(
+            first,
+            vec![AppAction::SkipSegment {
+                segment_id: "seg-intro".into(),
+                target_ms: 90_000,
+            }]
+        );
+        assert_eq!(osd.auto_skip_toast_text(), Some("Skipped Intro"));
+
+        // Stale pre-seek PositionUpdated inside [15s, 90s) must not emit duplicate SkipSegment.
+        let stale = osd.apply_player_event(&PlayerEvent::PositionUpdated {
+            position_ms: 16_500,
+        });
+        assert!(stale.is_empty());
+
+        let _ = osd.apply_player_event(&PlayerEvent::SeekCompleted {
+            position_ms: 90_000,
+        });
+        // Jump to chapter 2, then Next triggers next_episode_id.
+        let ch_next = osd.handle_input(&key_down(KeyCode::NextTrack));
+        assert_eq!(
+            ch_next.actions,
+            vec![AppAction::SeekToMs {
+                position_ms: 180_000
+            }]
+        );
+        let ep_next = osd.handle_input(&key_down(KeyCode::NextTrack));
+        assert_eq!(
+            ep_next.actions,
+            vec![AppAction::StartPlayback {
+                item_id: "ep-43".into(),
+                media_source_id: None,
+                start_position_ms: Some(0),
+                audio_stream_index: None,
+                subtitle_stream_index: None,
+            }]
+        );
+
+        osd.set_position_ms(1_500);
+        let ep_prev = osd.handle_input(&key_down(KeyCode::PreviousTrack));
+        assert_eq!(
+            ep_prev.actions,
+            vec![AppAction::StartPlayback {
+                item_id: "ep-41".into(),
+                media_source_id: None,
+                start_position_ms: Some(0),
+                audio_stream_index: None,
+                subtitle_stream_index: None,
+            }]
+        );
     }
 
     #[test]

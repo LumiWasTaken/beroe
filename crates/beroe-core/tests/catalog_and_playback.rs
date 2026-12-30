@@ -666,11 +666,22 @@ fn catalog_search_splits_episodes_from_series_and_rejects_dot_segments() -> Test
         )?;
         if !req1
             .request_line
-            .contains("IncludeItemTypes=Movie%2CSeries%2CBoxSet")
+            .contains("IncludeItemTypes=Movie%2CSeries")
         {
             return Err(format!(
                 "expected primary search query, got {}",
                 req1.request_line
+            ));
+        }
+
+        let req_box = accept_json(
+            &listener,
+            r#"{"Items":[{"Id":"bx-op","Name":"Long Anime Collection","Type":"BoxSet"}]}"#,
+        )?;
+        if !req_box.request_line.contains("IncludeItemTypes=BoxSet") {
+            return Err(format!(
+                "expected boxset search query, got {}",
+                req_box.request_line
             ));
         }
 
@@ -710,6 +721,7 @@ fn catalog_search_splits_episodes_from_series_and_rejects_dot_segments() -> Test
     let results = client.search("Long Anime", Some(20))?;
     assert_eq!(results.series.len(), 1);
     assert_eq!(results.movies.len(), 1);
+    assert_eq!(results.collections.len(), 1);
     assert_eq!(results.episodes.len(), 20);
 
     server.join().map_err(|_| "mock HTTP thread panicked")??;

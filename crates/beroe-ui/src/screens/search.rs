@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use beroe_backend::{InputEvent, KeyCode, PointerButton};
 use beroe_models::{
-    AppAction, AuthSession, CardAspect, CoreEvent, HomeFeed, ImageType, MediaItem, MediaItemKind,
-    SearchResults, UserSettings,
+    AppAction, AuthSession, CardAspect, CollectionType, CoreEvent, HomeFeed, ImageType, MediaItem,
+    MediaItemKind, SearchResults, UserSettings,
 };
 
 use super::header::{
@@ -34,7 +34,7 @@ const KEYBOARD_Y: f32 = QUERY_BAR_Y + QUERY_BAR_HEIGHT + 16.0;
 const KEYBOARD_HEIGHT: f32 = 340.0;
 const RESULTS_TOP_Y: f32 = KEYBOARD_Y + KEYBOARD_HEIGHT + 24.0;
 const MAX_SUGGESTIONS: usize = 6;
-const SEARCH_HINT: &str = "Search movies, series, episodes, and people...";
+const SEARCH_HINT: &str = "Search movies, shows, episodes, people, and collections...";
 
 #[inline]
 fn unicode_case_eq(a: &str, b: &str) -> bool {
@@ -340,10 +340,13 @@ impl SearchScreen {
     }
 
     pub const fn is_text_input_active(&self) -> bool {
-        matches!(
-            self.focus_zone,
-            SearchFocusZone::Keyboard | SearchFocusZone::QueryBar
-        )
+        true
+    }
+
+    const fn is_caret_active(&self) -> bool {
+        matches!(self.focus_zone, SearchFocusZone::Keyboard)
+            || (matches!(self.focus_zone, SearchFocusZone::QueryBar)
+                && !self.query_bar_clear_focused)
     }
 
     #[inline]
@@ -372,7 +375,7 @@ impl SearchScreen {
             || self.pending_debounce_sec.is_some()
             || self.pending_backdrop.is_some()
             || self.backdrop_fade < 1.0
-            || self.is_text_input_active()
+            || self.is_caret_active()
             || self
                 .keyboard
                 .is_animating(self.focus_zone == SearchFocusZone::Keyboard)
@@ -1040,30 +1043,55 @@ impl SearchScreen {
     }
 
     fn activate_focused_result(&self, play_immediately: bool) -> Vec<AppAction> {
-        let Some(item) = self.focused_item() else {
+        let Some((s_idx, c_idx)) = self.focused_card_coords() else {
             return Vec::new();
         };
-        if play_immediately
-            && matches!(
-                item.kind,
-                MediaItemKind::Movie
-                    | MediaItemKind::Episode
-                    | MediaItemKind::Video
-                    | MediaItemKind::Trailer
-            )
-        {
-            let start_position_ms = Some(if item.is_resumable() {
-                item.resume_position_ms()
-            } else {
-                0
-            });
-            vec![AppAction::StartPlayback {
-                item_id: item.id.clone(),
-                media_source_id: None,
-                start_position_ms,
-                audio_stream_index: None,
-                subtitle_stream_index: None,
-            }]
+        let Some(shelf) = self.shelves.get(s_idx) else {
+            return Vec::new();
+        };
+        let Some(item) = shelf.items.get(c_idx) else {
+            return Vec::new();
+        };
+        let is_collection_card = shelf.category == SearchShelfCategory::Collections
+            || item.kind == MediaItemKind::BoxSet;
+
+        if play_immediately {
+            if item.is_playable() {
+                let start_position_ms = Some(if item.is_resumable() {
+                    item.resume_position_ms()
+                } else {
+                    0
+                });
+                return vec![AppAction::StartPlayback {
+                    item_id: item.id.clone(),
+                    media_source_id: None,
+                    start_position_ms,
+                    audio_stream_index: None,
+                    subtitle_stream_index: None,
+                }];
+            }
+            if item.is_playable_container() || is_collection_card {
+                return vec![AppAction::StartPlayback {
+                    item_id: item.id.clone(),
+                    media_source_id: None,
+                    start_position_ms: None,
+                    audio_stream_index: None,
+                    subtitle_stream_index: None,
+                }];
+            }
+        }
+
+        if is_collection_card || item.is_browsable_container() {
+            let mut view = item.to_library_view();
+            if is_collection_card
+                && !matches!(
+                    &view.collection_type,
+                    CollectionType::Other(s) if s.eq_ignore_ascii_case("boxset")
+                )
+            {
+                view.collection_type = CollectionType::Other("boxset".to_string());
+            }
+            vec![AppAction::OpenLibrary { view }]
         } else {
             vec![AppAction::OpenItemDetail {
                 item_id: item.id.clone(),
@@ -1295,6 +1323,18 @@ impl SearchScreen {
 
         match self.focus_zone {
             SearchFocusZone::Header => {
+                if matches!(
+                    event,
+                    InputEvent::KeyDown {
+                        key: KeyCode::Backspace | KeyCode::Delete,
+                        ..
+                    }
+                ) {
+                    self.focus_zone = SearchFocusZone::Keyboard;
+                    self.target_scroll_y = 0.0;
+                    let out = self.keyboard.handle_input(event);
+                    return self.handle_keyboard_outcome(out);
+                }
                 let out = self.header.handle_input(event, header_y);
                 self.handle_header_outcome(out)
             }
@@ -1480,6 +1520,12 @@ impl SearchScreen {
     fn handle_results_input(&mut self, event: &InputEvent) -> SearchInputResult {
         let mut res = SearchInputResult::default();
         if let InputEvent::KeyDown { key, .. } = event {
+            if matches!(key, KeyCode::Backspace | KeyCode::Delete) {
+                self.focus_zone = SearchFocusZone::Keyboard;
+                self.target_scroll_y = 0.0;
+                let out = self.keyboard.handle_input(event);
+                return self.handle_keyboard_outcome(out);
+            }
             match key {
                 KeyCode::Back | KeyCode::Search | KeyCode::PageUp => {
                     self.focus_zone = SearchFocusZone::Keyboard;
@@ -1555,20 +1601,32 @@ impl SearchScreen {
                     _ => item.production_year.map(|y| y.to_string()),
                 }
             }
-            SearchShelfCategory::Series => match (item.production_year, item.status.as_deref()) {
-                (Some(y), Some("Continuing")) => Some(format!("{y} - Present")),
-                (Some(y), _) => Some(y.to_string()),
-                _ => None,
-            },
+            SearchShelfCategory::Series => item.year_range_label(),
             SearchShelfCategory::People => item
                 .original_title
                 .as_deref()
                 .map(str::trim)
                 .filter(|t| !t.is_empty() && *t != item.name.trim())
                 .map(str::to_string),
-            SearchShelfCategory::Movies | SearchShelfCategory::Collections => item
+            SearchShelfCategory::Movies => item
                 .production_year
                 .map(|y| y.to_string())
+                .or_else(|| item.formatted_runtime()),
+            SearchShelfCategory::Collections => item
+                .production_year
+                .map(|y| y.to_string())
+                .or_else(|| {
+                    item.child_count
+                        .or(item.recursive_item_count)
+                        .filter(|&n| n > 0)
+                        .map(|n| {
+                            if n == 1 {
+                                "1 item".to_string()
+                            } else {
+                                format!("{n} items")
+                            }
+                        })
+                })
                 .or_else(|| item.formatted_runtime()),
         }
     }
@@ -2162,7 +2220,14 @@ mod tests {
                 kind: MediaItemKind::Person,
                 ..Default::default()
             }],
-            collections: Vec::new(),
+            collections: vec![MediaItem {
+                id: "box-1".to_string(),
+                name: "Sci-Fi Collection".to_string(),
+                kind: MediaItemKind::BoxSet,
+                child_count: Some(3),
+                primary_image_tag: Some("ctag".to_string()),
+                ..Default::default()
+            }],
         }
     }
 
@@ -2202,6 +2267,7 @@ mod tests {
                 SearchShelfCategory::Series,
                 SearchShelfCategory::Episodes,
                 SearchShelfCategory::People,
+                SearchShelfCategory::Collections,
             ]
         );
 
@@ -2394,5 +2460,113 @@ mod tests {
             .commands()
             .iter()
             .any(|c| matches!(c, DrawCommand::Text { text, .. } if text == "Shows")));
+    }
+
+    #[test]
+    fn search_collections_shelf_person_detail_and_boxset_library_routing() {
+        use super::super::keyboard::DrawCommand;
+
+        let mut screen = SearchScreen::new();
+        assert!(screen.is_text_input_active());
+
+        let _ = screen.handle_input(&InputEvent::TextInput {
+            text: "Sci".to_string(),
+        });
+        let _ = screen.tick(0.35);
+        let _ = screen.apply_event(&CoreEvent::SearchResultsLoaded {
+            query: "Sci".to_string(),
+            results: sample_search_results(),
+        });
+
+        press_key(&mut screen, KeyCode::Down, 4);
+        assert_eq!(screen.focus_zone(), SearchFocusZone::Results);
+        assert_eq!(screen.focused_card_coords(), Some((0, 0)));
+
+        // Shelf 1: Shows -> KeyCode::Play direct-plays Series container.
+        press_key(&mut screen, KeyCode::Down, 1);
+        assert_eq!(screen.focused_card_coords(), Some((1, 0)));
+        let series_play = screen.handle_input(&key_down(KeyCode::Play));
+        assert_eq!(
+            series_play.actions,
+            vec![AppAction::StartPlayback {
+                item_id: "ser-1".to_string(),
+                media_source_id: None,
+                start_position_ms: None,
+                audio_stream_index: None,
+                subtitle_stream_index: None,
+            }]
+        );
+
+        // Shelf 3: People -> clicking or pressing Play opens Person DetailScreen.
+        press_key(&mut screen, KeyCode::Down, 2);
+        assert_eq!(screen.focused_card_coords(), Some((3, 0)));
+        let person_ok = screen.handle_input(&key_down(KeyCode::Ok));
+        assert_eq!(
+            person_ok.actions,
+            vec![AppAction::OpenItemDetail {
+                item_id: "per-1".to_string(),
+            }]
+        );
+        let person_play = screen.handle_input(&key_down(KeyCode::Play));
+        assert_eq!(
+            person_play.actions,
+            vec![AppAction::OpenItemDetail {
+                item_id: "per-1".to_string(),
+            }]
+        );
+
+        // Shelf 4: Collections -> clicking opens BoxSet LibraryScreen; Play direct-plays container.
+        press_key(&mut screen, KeyCode::Down, 1);
+        assert_eq!(screen.focused_card_coords(), Some((4, 0)));
+        for _ in 0..30 {
+            let _ = screen.tick(0.05);
+        }
+        assert!(!screen.is_scrolling());
+        assert!(!screen.is_animating());
+
+        let mut recorder = DrawCommandList::new();
+        recorder.mark_texture_resident("item:box-1:Primary:ctag:w360");
+        screen.render(&mut recorder);
+        assert!(recorder
+            .commands()
+            .iter()
+            .any(|c| matches!(c, DrawCommand::Text { text, .. } if text == "Collections")));
+        assert!(recorder
+            .commands()
+            .iter()
+            .any(|c| matches!(c, DrawCommand::Text { text, .. } if text == "Sci-Fi Collection")));
+
+        assert_eq!(
+            SearchScreen::secondary_label_for_item(
+                SearchShelfCategory::Collections,
+                screen.focused_item().expect("focused boxset"),
+            )
+            .as_deref(),
+            Some("3 items")
+        );
+        let boxset_ok = screen.handle_input(&key_down(KeyCode::Ok));
+        assert!(matches!(
+            boxset_ok.actions.as_slice(),
+            [AppAction::OpenLibrary { view }]
+                if view.id == "box-1"
+                    && view.name == "Sci-Fi Collection"
+                    && matches!(&view.collection_type, CollectionType::Other(s) if s == "boxset")
+        ));
+        let boxset_play = screen.handle_input(&key_down(KeyCode::Play));
+        assert_eq!(
+            boxset_play.actions,
+            vec![AppAction::StartPlayback {
+                item_id: "box-1".to_string(),
+                media_source_id: None,
+                start_position_ms: None,
+                audio_stream_index: None,
+                subtitle_stream_index: None,
+            }]
+        );
+
+        // Backspace from Results edits query and jumps back to Keyboard.
+        let _ = screen.handle_input(&key_down(KeyCode::Backspace));
+        assert_eq!(screen.focus_zone(), SearchFocusZone::Keyboard);
+        assert_eq!(screen.query(), "Sc");
     }
 }

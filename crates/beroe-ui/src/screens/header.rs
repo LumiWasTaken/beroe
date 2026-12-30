@@ -421,6 +421,8 @@ pub struct TopHeaderBar {
     username: String,
     user_id: Option<String>,
     user_avatar_tag: Option<String>,
+    server_scope: Option<String>,
+    server_name: Option<String>,
     clock_hm: (u8, u8),
     clock_override: Option<(u8, u8)>,
     clock_refresh_accum: f32,
@@ -450,6 +452,8 @@ impl TopHeaderBar {
             username: "User".to_string(),
             user_id: None,
             user_avatar_tag: None,
+            server_scope: None,
+            server_name: None,
             clock_hm: current_24h_clock_hm(),
             clock_override: None,
             clock_refresh_accum: 0.0,
@@ -483,6 +487,18 @@ impl TopHeaderBar {
     pub fn set_session(&mut self, session: Option<&AuthSession>) {
         match session {
             Some(sess) => {
+                let next_scope = if !sess.server_id.trim().is_empty() {
+                    Some(sess.server_id.trim().to_string())
+                } else {
+                    let clean_url = sess.server_url.trim().trim_end_matches('/');
+                    (!clean_url.is_empty()).then(|| clean_url.to_string())
+                };
+                if self.user_id.as_deref() != Some(sess.user_id.as_str())
+                    || self.user_avatar_tag != sess.primary_image_tag
+                    || self.server_scope != next_scope
+                {
+                    self.requested_images.clear();
+                }
                 self.username = if sess.username.is_empty() {
                     "User".to_string()
                 } else {
@@ -490,13 +506,34 @@ impl TopHeaderBar {
                 };
                 self.user_id = Some(sess.user_id.clone());
                 self.user_avatar_tag = sess.primary_image_tag.clone();
+                self.server_scope = next_scope;
+                let clean_srv = sess.server_name.trim();
+                self.server_name = (!clean_srv.is_empty()).then(|| clean_srv.to_string());
             }
             None => {
                 self.username = "User".to_string();
                 self.user_id = None;
                 self.user_avatar_tag = None;
+                self.server_scope = None;
+                self.server_name = None;
+                self.requested_images.clear();
             }
         }
+    }
+
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub fn server_name(&self) -> Option<&str> {
+        self.server_name.as_deref()
+    }
+
+    pub fn avatar_rect(&self, y_offset: f32) -> Option<UiRect> {
+        self.layout_slots(y_offset)
+            .into_iter()
+            .find(|s| s.slot == HeaderFocusSlot::UserAvatar)
+            .map(|s| s.rect)
     }
 
     pub fn set_title(&mut self, title: impl Into<String>) {
@@ -568,7 +605,10 @@ impl TopHeaderBar {
     pub fn user_avatar_cache_key(&self) -> Option<String> {
         let uid = self.user_id.as_deref().filter(|s| !s.is_empty())?;
         let tag = self.user_avatar_tag.as_deref().filter(|s| !s.is_empty())?;
-        Some(format!("user:{uid}:Primary:{tag}:w96"))
+        match self.server_scope.as_deref().filter(|s| !s.is_empty()) {
+            Some(scope) => Some(format!("user:{scope}:{uid}:Primary:{tag}:w96")),
+            None => Some(format!("user:{uid}:Primary:{tag}:w96")),
+        }
     }
 
     pub fn clear_requested_images(&mut self) {
@@ -1054,5 +1094,59 @@ mod tests {
             c,
             DrawCommand::Quad { style, .. } if style.fill == TvColors::BG_CANVAS
         )));
+    }
+
+    #[test]
+    fn header_scopes_avatar_cache_key_by_server_and_emits_user_menu_event() {
+        let mut header = TopHeaderBar::new_home();
+        let sess_a = AuthSession {
+            server_id: "srv-alpha".to_string(),
+            server_url: "https://alpha.example.com".to_string(),
+            server_name: "Alpha".to_string(),
+            user_id: "u-1".to_string(),
+            username: "Alice".to_string(),
+            primary_image_tag: Some("av-1".to_string()),
+            ..Default::default()
+        };
+        header.set_session(Some(&sess_a));
+        assert_eq!(header.username(), "Alice");
+        assert_eq!(header.server_name(), Some("Alpha"));
+        assert_eq!(
+            header.user_avatar_cache_key().as_deref(),
+            Some("user:srv-alpha:u-1:Primary:av-1:w96")
+        );
+        let reqs_a = header.take_pending_image_requests();
+        assert_eq!(reqs_a.len(), 1);
+        assert!(header.take_pending_image_requests().is_empty());
+
+        let sess_b = AuthSession {
+            server_id: "srv-beta".to_string(),
+            server_url: "https://beta.example.com".to_string(),
+            server_name: "Beta".to_string(),
+            user_id: "u-1".to_string(),
+            username: "Alice".to_string(),
+            primary_image_tag: Some("av-1".to_string()),
+            ..Default::default()
+        };
+        header.set_session(Some(&sess_b));
+        assert_eq!(
+            header.user_avatar_cache_key().as_deref(),
+            Some("user:srv-beta:u-1:Primary:av-1:w96")
+        );
+        assert_eq!(header.take_pending_image_requests().len(), 1);
+
+        let avatar_rect = header.avatar_rect(0.0).expect("avatar slot");
+        let (ax, ay) = avatar_rect.center();
+        assert_eq!(
+            header.handle_input(
+                &InputEvent::PointerDown {
+                    x: ax,
+                    y: ay,
+                    button: PointerButton::Primary,
+                },
+                0.0,
+            ),
+            HeaderEvent::OpenUserMenu
+        );
     }
 }

@@ -173,10 +173,24 @@ impl ArtworkRequest {
         Self {
             server_scope: None,
             item_id: item_id.into(),
+            image_index: image_type.chapter_index(),
             image_type,
-            image_index: None,
             tag: normalize_optional_token(tag.as_deref()),
             max_width: DEFAULT_CARD_MAX_WIDTH,
+            max_height: None,
+            quality: DEFAULT_CARD_QUALITY,
+            format: "webp".to_string(),
+        }
+    }
+
+    pub fn chapter(item_id: impl Into<String>, chapter_index: u32, tag: Option<String>) -> Self {
+        Self {
+            server_scope: None,
+            item_id: item_id.into(),
+            image_type: ImageType::Chapter(chapter_index),
+            image_index: Some(chapter_index),
+            tag: normalize_optional_token(tag.as_deref()),
+            max_width: 480,
             max_height: None,
             quality: DEFAULT_CARD_QUALITY,
             format: "webp".to_string(),
@@ -217,7 +231,10 @@ impl ArtworkRequest {
             .filter(|s| !s.is_empty())
             .unwrap_or("local");
         let item_part = self.item_id.trim();
-        let idx_part = self.image_index.unwrap_or(0);
+        let idx_part = self
+            .image_index
+            .or_else(|| self.image_type.chapter_index())
+            .unwrap_or(0);
         let tag_part = self
             .tag
             .as_deref()
@@ -240,7 +257,8 @@ impl ArtworkRequest {
     pub fn endpoint_path(&self) -> HttpResult<String> {
         let encoded_id = encode_path_segment(&self.item_id)?;
         let seg = self.image_type.as_path_segment();
-        Ok(match self.image_index {
+        let effective_idx = self.image_index.or_else(|| self.image_type.chapter_index());
+        Ok(match effective_idx {
             Some(idx) => format!("/Items/{encoded_id}/Images/{seg}/{idx}"),
             None => format!("/Items/{encoded_id}/Images/{seg}"),
         })

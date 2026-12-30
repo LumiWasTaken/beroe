@@ -7,7 +7,7 @@ use crate::serde_helpers::{
     deserialize_critic_rating, deserialize_non_negative_opt_u16, deserialize_non_negative_opt_u32,
     deserialize_non_negative_opt_u64, deserialize_non_negative_opt_u8,
     deserialize_non_negative_u32, deserialize_non_negative_u64, deserialize_string_map,
-    deserialize_string_vec, deserialize_studios, null_to_default,
+    deserialize_string_vec, deserialize_studios, deserialize_u16_vec, null_to_default,
 };
 
 type RawImageTagMap = BTreeMap<String, Option<String>>;
@@ -285,6 +285,7 @@ pub enum ImageType {
     Thumb,
     Logo,
     Banner,
+    Chapter(u32),
 }
 
 impl ImageType {
@@ -295,6 +296,14 @@ impl ImageType {
             Self::Thumb => "Thumb",
             Self::Logo => "Logo",
             Self::Banner => "Banner",
+            Self::Chapter(_) => "Chapter",
+        }
+    }
+
+    pub const fn chapter_index(&self) -> Option<u32> {
+        match self {
+            Self::Chapter(idx) => Some(*idx),
+            _ => None,
         }
     }
 }
@@ -351,6 +360,23 @@ impl ChapterInfo {
     #[inline]
     pub const fn start_ms(&self) -> u64 {
         ticks_to_ms(self.start_position_ticks)
+    }
+
+    #[inline]
+    pub const fn image_type(&self) -> ImageType {
+        ImageType::Chapter(self.index)
+    }
+
+    pub fn formatted_timestamp(&self) -> String {
+        let total_secs = self.start_ms() / 1_000;
+        let hours = total_secs / 3_600;
+        let minutes = (total_secs % 3_600) / 60;
+        let seconds = total_secs % 60;
+        if hours > 0 {
+            format!("{hours}:{minutes:02}:{seconds:02}")
+        } else {
+            format!("{minutes:02}:{seconds:02}")
+        }
     }
 }
 
@@ -815,6 +841,61 @@ impl MediaSourceInfo {
             .filter(|s| s.stream_type == MediaStreamType::Subtitle)
             .collect()
     }
+
+    pub fn display_label(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let trimmed_name = self.name.trim();
+        if !trimmed_name.is_empty() {
+            parts.push(trimmed_name.to_string());
+        }
+        let contains_ci = |parts: &[String], needle: &str| {
+            parts.iter().any(|p| {
+                p.to_ascii_lowercase()
+                    .contains(&needle.to_ascii_lowercase())
+            })
+        };
+        if let Some(vs) = self.video_stream() {
+            if let Some(res) = vs.resolution_badge() {
+                if !contains_ci(&parts, res) {
+                    parts.push(res.to_string());
+                }
+            }
+            if let Some(hdr) = vs.hdr_badge() {
+                if !contains_ci(&parts, hdr) {
+                    parts.push(hdr.to_string());
+                }
+            }
+            let codec = vs.codec.trim().to_ascii_uppercase();
+            if !codec.is_empty() && !contains_ci(&parts, &codec) {
+                parts.push(codec);
+            }
+        }
+        if let Some(cont) = self
+            .container
+            .as_deref()
+            .and_then(|c| c.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let upper = if cont.eq_ignore_ascii_case("matroska") {
+                "MKV".to_string()
+            } else {
+                cont.to_ascii_uppercase()
+            };
+            if !contains_ci(&parts, &upper) {
+                parts.push(upper);
+            }
+        }
+        if parts.is_empty() {
+            if self.id.trim().is_empty() {
+                "Default Version".to_string()
+            } else {
+                self.id.clone()
+            }
+        } else {
+            parts.join(" - ")
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -839,6 +920,11 @@ pub struct MediaItem {
     pub genres: Vec<String>,
     pub studios: Vec<String>,
     pub tags: Vec<String>,
+    pub production_locations: Vec<String>,
+    pub air_days: Vec<String>,
+    pub air_time: Option<String>,
+    pub local_trailer_count: Option<u32>,
+    pub special_feature_count: Option<u32>,
 
     pub series_id: Option<String>,
     pub series_name: Option<String>,
@@ -945,6 +1031,32 @@ impl<'de> Deserialize<'de> for MediaItem {
             studios: Vec<String>,
             #[serde(default, deserialize_with = "deserialize_string_vec", alias = "Tags")]
             tags: Vec<String>,
+            #[serde(
+                default,
+                deserialize_with = "deserialize_string_vec",
+                alias = "ProductionLocations"
+            )]
+            production_locations: Vec<String>,
+            #[serde(
+                default,
+                deserialize_with = "deserialize_string_vec",
+                alias = "AirDays"
+            )]
+            air_days: Vec<String>,
+            #[serde(default, alias = "AirTime")]
+            air_time: Option<String>,
+            #[serde(
+                default,
+                deserialize_with = "deserialize_non_negative_opt_u32",
+                alias = "LocalTrailerCount"
+            )]
+            local_trailer_count: Option<u32>,
+            #[serde(
+                default,
+                deserialize_with = "deserialize_non_negative_opt_u32",
+                alias = "SpecialFeatureCount"
+            )]
+            special_feature_count: Option<u32>,
 
             #[serde(default, alias = "SeriesId")]
             series_id: Option<String>,
@@ -1135,6 +1247,11 @@ impl<'de> Deserialize<'de> for MediaItem {
             genres: raw.genres,
             studios: raw.studios,
             tags: raw.tags,
+            production_locations: raw.production_locations,
+            air_days: raw.air_days,
+            air_time: raw.air_time.filter(|s| !s.trim().is_empty()),
+            local_trailer_count: raw.local_trailer_count,
+            special_feature_count: raw.special_feature_count,
             series_id: raw.series_id,
             series_name: raw.series_name,
             season_id: raw.season_id,
@@ -1189,6 +1306,94 @@ impl MediaItem {
 
     pub const fn is_resumable(&self) -> bool {
         self.user_data.playback_position_ticks > 0 && !self.user_data.played
+    }
+
+    pub const fn is_playable(&self) -> bool {
+        matches!(
+            self.kind,
+            MediaItemKind::Movie
+                | MediaItemKind::Episode
+                | MediaItemKind::Video
+                | MediaItemKind::MusicVideo
+                | MediaItemKind::Trailer
+                | MediaItemKind::TvChannel
+                | MediaItemKind::Program
+                | MediaItemKind::Recording
+                | MediaItemKind::Audio
+        )
+    }
+
+    pub const fn is_playable_container(&self) -> bool {
+        matches!(
+            self.kind,
+            MediaItemKind::Series | MediaItemKind::Season | MediaItemKind::BoxSet
+        )
+    }
+
+    pub const fn is_browsable_container(&self) -> bool {
+        matches!(
+            self.kind,
+            MediaItemKind::BoxSet
+                | MediaItemKind::Folder
+                | MediaItemKind::CollectionFolder
+                | MediaItemKind::UserView
+        )
+    }
+
+    pub fn to_library_view(&self) -> LibraryView {
+        let collection_type = match self.kind {
+            MediaItemKind::BoxSet => CollectionType::Other("boxset".to_string()),
+            MediaItemKind::Folder | MediaItemKind::CollectionFolder => CollectionType::Folders,
+            _ => CollectionType::Mixed,
+        };
+        LibraryView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            collection_type,
+            primary_image_tag: self.primary_image_tag.clone(),
+            backdrop_image_tags: self.backdrop_image_tags.clone(),
+            primary_blurhash: self.primary_blurhash.clone(),
+            child_count: self.child_count.or(self.recursive_item_count),
+        }
+    }
+
+    pub fn year_range_label(&self) -> Option<String> {
+        let parse_iso_year = |iso: Option<&str>| -> Option<u16> {
+            let y = iso?.trim().get(..4)?.parse::<u16>().ok()?;
+            (y >= 1800).then_some(y)
+        };
+        let start = self
+            .production_year
+            .filter(|&y| y >= 1800)
+            .or_else(|| parse_iso_year(self.premiere_date.as_deref()))?;
+        if self
+            .status
+            .as_deref()
+            .is_some_and(|st| st.trim().eq_ignore_ascii_case("Continuing"))
+        {
+            return Some(format!("{start} - Present"));
+        }
+        if let Some(end) = parse_iso_year(self.end_date.as_deref()).filter(|&e| e > start) {
+            return Some(format!("{start} - {end}"));
+        }
+        Some(start.to_string())
+    }
+
+    pub fn air_schedule_label(&self) -> Option<String> {
+        let days: Vec<&str> = self
+            .air_days
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .collect();
+        let time = non_empty_trimmed(self.air_time.as_deref());
+        match (days.is_empty(), time) {
+            (true, None) => None,
+            (false, None) => Some(days.join(", ")),
+            (true, Some(t)) => Some(t.to_string()),
+            (false, Some(t)) => Some(format!("{} {t}", days.join(", "))),
+        }
     }
 
     pub fn progress_ratio(&self) -> f32 {
@@ -1371,10 +1576,38 @@ impl MediaItem {
             .or_else(|| self.media_sources.first().and_then(|ms| ms.video_stream()))
     }
 
+    pub fn video_stream_for_source(&self, source_id: Option<&str>) -> Option<&MediaStream> {
+        if let Some(id) = non_empty_trimmed(source_id) {
+            if let Some(vs) = self
+                .media_sources
+                .iter()
+                .find(|ms| ms.id == id)
+                .and_then(MediaSourceInfo::video_stream)
+            {
+                return Some(vs);
+            }
+        }
+        self.primary_video_stream()
+    }
+
     pub fn directors(&self) -> Vec<&PersonCredit> {
         self.people
             .iter()
             .filter(|p| p.kind == PersonRoleKind::Director)
+            .collect()
+    }
+
+    pub fn writers(&self) -> Vec<&PersonCredit> {
+        self.people
+            .iter()
+            .filter(|p| p.kind == PersonRoleKind::Writer)
+            .collect()
+    }
+
+    pub fn creators(&self) -> Vec<&PersonCredit> {
+        self.people
+            .iter()
+            .filter(|p| p.kind == PersonRoleKind::Creator)
             .collect()
     }
 
@@ -1464,10 +1697,13 @@ pub struct LibraryQuery {
     #[serde(deserialize_with = "null_to_default")]
     pub genres: Vec<String>,
     #[serde(deserialize_with = "null_to_default")]
+    pub tags: Vec<String>,
+    #[serde(deserialize_with = "null_to_default")]
     pub years: Vec<u16>,
     pub name_starts_with: Option<String>,
     pub search_term: Option<String>,
     pub recursive: bool,
+    pub folder_first: bool,
     pub start_index: u32,
     pub limit: u32,
 }
@@ -1481,14 +1717,32 @@ impl Default for LibraryQuery {
             sort_order: SortOrder::Ascending,
             filters: Vec::new(),
             genres: Vec::new(),
+            tags: Vec::new(),
             years: Vec::new(),
             name_starts_with: None,
             search_term: None,
             recursive: true,
+            folder_first: false,
             start_index: 0,
             limit: 60,
         }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryFilters {
+    #[serde(default, deserialize_with = "deserialize_studios", alias = "Genres")]
+    pub genres: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_studios", alias = "Tags")]
+    pub tags: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_string_vec",
+        alias = "OfficialRatings"
+    )]
+    pub official_ratings: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_u16_vec", alias = "Years")]
+    pub years: Vec<u16>,
 }
 
 impl LibraryQuery {
@@ -1581,6 +1835,22 @@ pub struct ItemDetailBundle {
     pub episodes: Vec<MediaItem>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub similar: Vec<MediaItem>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub extras: Vec<MediaItem>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub local_trailers: Vec<MediaItem>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub person_credits: Vec<MediaItem>,
+}
+
+impl ItemDetailBundle {
+    pub fn person_appears_in(&self) -> &[MediaItem] {
+        if !self.person_credits.is_empty() {
+            &self.person_credits
+        } else {
+            &self.similar
+        }
+    }
 }
 
 #[cfg(test)]

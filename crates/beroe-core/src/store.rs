@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use beroe_backend::PlatformServices;
 use beroe_models::{
     AuthSession, SavedAccountsState, ServerEndpoint, UserSettings, DEFAULT_IMAGE_CACHE_MAX_BYTES,
-    DEFAULT_TEXTURE_CACHE_MAX_BYTES, DEFAULT_TV_MAX_BITRATE_BPS,
+    DEFAULT_TEXTURE_CACHE_MAX_BYTES,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -166,11 +166,16 @@ impl ConfigStore {
     pub fn remove_server(&self, server_id_or_url: &str) -> StoreResult<SavedAccountsState> {
         let mut state = self.load_accounts()?;
         let target = server_id_or_url.trim();
+        let target_url = target.trim_end_matches('/');
 
         let mut removed_urls = Vec::new();
         let mut removed_ids = Vec::new();
         state.servers.retain(|srv| {
-            let matches = srv.id.as_deref() == Some(target) || srv.base_url == target;
+            let matches = srv.id.as_deref() == Some(target)
+                || srv
+                    .base_url
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(target_url);
             if matches {
                 removed_urls.push(srv.base_url.clone());
                 if let Some(id) = srv.id.clone() {
@@ -284,9 +289,7 @@ impl ConfigStore {
 }
 
 fn sanitize_settings(mut settings: UserSettings) -> UserSettings {
-    if settings.max_bitrate_bps == 0 {
-        settings.max_bitrate_bps = DEFAULT_TV_MAX_BITRATE_BPS;
-    } else if settings.max_bitrate_bps < MIN_ALLOWED_BITRATE_BPS {
+    if settings.max_bitrate_bps > 0 && settings.max_bitrate_bps < MIN_ALLOWED_BITRATE_BPS {
         settings.max_bitrate_bps = MIN_ALLOWED_BITRATE_BPS;
     }
     if settings.skip_forward_seconds == 0 {
@@ -467,7 +470,7 @@ fn now_unix_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use beroe_models::BurnSubtitlesMode;
+    use beroe_models::{BurnSubtitlesMode, DEFAULT_TV_MAX_BITRATE_BPS};
 
     use super::*;
 

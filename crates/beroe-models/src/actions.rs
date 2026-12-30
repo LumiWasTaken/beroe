@@ -2,10 +2,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{AuthSession, PublicUser, QuickConnectStage};
+use crate::auth::{AuthSession, PublicUser, QuickConnectStage, SavedAccountsState};
 use crate::media::{
-    HomeFeed, ImageType, ItemDetailBundle, LibraryQuery, LibraryView, MediaItem, PaginatedItems,
-    SearchResults,
+    HomeFeed, ImageType, ItemDetailBundle, LibraryFilters, LibraryQuery, LibraryView, MediaItem,
+    MediaItemKind, PaginatedItems, SearchResults,
 };
 use crate::playback::{PlaybackPlan, PlaybackReportEvent, SubtitleTrackData};
 use crate::server::{DiscoveredServer, ServerEndpoint};
@@ -52,6 +52,17 @@ pub enum AppAction {
     OpenLibrary {
         view: LibraryView,
     },
+    OpenFilteredLibrary {
+        parent_id: Option<String>,
+        title: String,
+        genre: Option<String>,
+        tag: Option<String>,
+        include_item_types: Vec<MediaItemKind>,
+    },
+    LoadLibraryFilters {
+        parent_id: Option<String>,
+        include_item_types: Vec<MediaItemKind>,
+    },
     QueryLibraryItems {
         query: LibraryQuery,
     },
@@ -93,6 +104,9 @@ pub enum AppAction {
         start_position_ms: Option<u64>,
         audio_stream_index: Option<u32>,
         subtitle_stream_index: Option<Option<u32>>,
+    },
+    PlayContainer {
+        item_id: String,
     },
     TogglePlayPause,
     Play,
@@ -138,6 +152,7 @@ pub enum AppAction {
     SaveSettings {
         settings: UserSettings,
     },
+    ClearImageCache,
     RequestPlatformTextInput {
         initial_text: String,
         hint: String,
@@ -202,6 +217,28 @@ impl fmt::Debug for AppAction {
             Self::OpenLibrary { view } => {
                 f.debug_struct("OpenLibrary").field("view", view).finish()
             }
+            Self::OpenFilteredLibrary {
+                parent_id,
+                title,
+                genre,
+                tag,
+                include_item_types,
+            } => f
+                .debug_struct("OpenFilteredLibrary")
+                .field("parent_id", parent_id)
+                .field("title", title)
+                .field("genre", genre)
+                .field("tag", tag)
+                .field("include_item_types", include_item_types)
+                .finish(),
+            Self::LoadLibraryFilters {
+                parent_id,
+                include_item_types,
+            } => f
+                .debug_struct("LoadLibraryFilters")
+                .field("parent_id", parent_id)
+                .field("include_item_types", include_item_types)
+                .finish(),
             Self::QueryLibraryItems { query } => f
                 .debug_struct("QueryLibraryItems")
                 .field("query", query)
@@ -262,6 +299,10 @@ impl fmt::Debug for AppAction {
                 .field("start_position_ms", start_position_ms)
                 .field("audio_stream_index", audio_stream_index)
                 .field("subtitle_stream_index", subtitle_stream_index)
+                .finish(),
+            Self::PlayContainer { item_id } => f
+                .debug_struct("PlayContainer")
+                .field("item_id", item_id)
                 .finish(),
             Self::TogglePlayPause => f.write_str("TogglePlayPause"),
             Self::Play => f.write_str("Play"),
@@ -325,6 +366,7 @@ impl fmt::Debug for AppAction {
                 .debug_struct("SaveSettings")
                 .field("settings", settings)
                 .finish(),
+            Self::ClearImageCache => f.write_str("ClearImageCache"),
             Self::RequestPlatformTextInput {
                 initial_text,
                 hint,
@@ -412,6 +454,9 @@ pub enum CoreEvent {
     Authenticated {
         session: AuthSession,
     },
+    AccountsUpdated {
+        accounts: SavedAccountsState,
+    },
     SignedOut,
     HomeLoaded {
         feed: HomeFeed,
@@ -422,6 +467,10 @@ pub enum CoreEvent {
     LibraryPageLoaded {
         parent_id: String,
         page: PaginatedItems<MediaItem>,
+    },
+    LibraryFiltersLoaded {
+        parent_id: Option<String>,
+        filters: LibraryFilters,
     },
     ItemDetailLoaded {
         detail: Box<ItemDetailBundle>,

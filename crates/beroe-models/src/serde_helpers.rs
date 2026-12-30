@@ -247,3 +247,15 @@ where
     let raw = Option::<Vec<Option<String>>>::deserialize(deserializer)?;
     Ok(raw.unwrap_or_default().into_iter().flatten().collect())
 }
+
+pub(crate) fn deserialize_u16_vec<'de, D>(deserializer: D) -> Result<Vec<u16>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<Vec<i64>>::deserialize(deserializer)?;
+    Ok(raw
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| u16::try_from(v).ok())
+        .collect())
+}

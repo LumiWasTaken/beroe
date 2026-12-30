@@ -1,7 +1,7 @@
 use beroe_backend::{InputEvent, KeyCode, PointerButton};
 use beroe_models::{
-    AppAction, AuthSession, BurnSubtitlesMode, CoreEvent, UserSettings,
-    DEFAULT_DESKTOP_MAX_BITRATE_BPS, DEFAULT_TV_MAX_BITRATE_BPS,
+    AppAction, AuthSession, BurnSubtitlesMode, CoreEvent, SegmentSkipAction, SubtitleSelectionMode,
+    UserSettings, DEFAULT_DESKTOP_MAX_BITRATE_BPS, DEFAULT_TV_MAX_BITRATE_BPS,
 };
 
 use super::header::{
@@ -19,6 +19,8 @@ const ROW_GAP_Y: f32 = 12.0;
 const SECTION_HEADER_HEIGHT: f32 = 48.0;
 const SECTION_TOP_GAP: f32 = 28.0;
 const ACCOUNT_BANNER_HEIGHT: f32 = 78.0;
+const MODAL_MAX_VISIBLE_OPTIONS: usize = 7;
+const CACHE_CLEARED_FEEDBACK_SEC: f32 = 2.2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SettingsCategory {
@@ -142,23 +144,251 @@ const fn burn_mode_info(mode: BurnSubtitlesMode) -> (&'static str, &'static str)
     }
 }
 
+const LANGUAGE_OPTIONS: [(Option<&str>, &str, &str); 11] = [
+    (
+        None,
+        "Default",
+        "Use server and media stream default track preference",
+    ),
+    (
+        Some("jpn"),
+        "Japanese (jpn)",
+        "Prefer Japanese audio or subtitle streams",
+    ),
+    (
+        Some("eng"),
+        "English (eng)",
+        "Prefer English audio or subtitle streams",
+    ),
+    (
+        Some("deu"),
+        "German (deu)",
+        "Prefer German audio or subtitle streams",
+    ),
+    (
+        Some("fra"),
+        "French (fra)",
+        "Prefer French audio or subtitle streams",
+    ),
+    (
+        Some("spa"),
+        "Spanish (spa)",
+        "Prefer Spanish audio or subtitle streams",
+    ),
+    (
+        Some("ita"),
+        "Italian (ita)",
+        "Prefer Italian audio or subtitle streams",
+    ),
+    (
+        Some("por"),
+        "Portuguese (por)",
+        "Prefer Portuguese audio or subtitle streams",
+    ),
+    (
+        Some("kor"),
+        "Korean (kor)",
+        "Prefer Korean audio or subtitle streams",
+    ),
+    (
+        Some("zho"),
+        "Chinese (zho)",
+        "Prefer Chinese audio or subtitle streams",
+    ),
+    (
+        Some("rus"),
+        "Russian (rus)",
+        "Prefer Russian audio or subtitle streams",
+    ),
+];
+
+fn normalize_lang_code(code: Option<&str>) -> Option<String> {
+    let raw = code?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "ja" | "jpn" => "jpn",
+        "en" | "eng" => "eng",
+        "de" | "deu" | "ger" => "deu",
+        "fr" | "fra" | "fre" => "fra",
+        "es" | "spa" => "spa",
+        "it" | "ita" => "ita",
+        "pt" | "por" => "por",
+        "ko" | "kor" => "kor",
+        "zh" | "zho" | "chi" => "zho",
+        "ru" | "rus" => "rus",
+        _ => return Some(lower),
+    };
+    Some(mapped.to_string())
+}
+
+fn language_option_index(current: Option<&str>) -> usize {
+    let norm = normalize_lang_code(current);
+    LANGUAGE_OPTIONS
+        .iter()
+        .position(|(code, _, _)| *code == norm.as_deref())
+        .unwrap_or(0)
+}
+
+fn language_display_label(current: Option<&str>) -> String {
+    let norm = normalize_lang_code(current);
+    if let Some((_, label, _)) = LANGUAGE_OPTIONS
+        .iter()
+        .find(|(code, _, _)| *code == norm.as_deref())
+    {
+        (*label).to_string()
+    } else {
+        norm.unwrap_or_else(|| "Default".to_string())
+    }
+}
+
+const SUBTITLE_MODE_OPTIONS: [SubtitleSelectionMode; 5] = [
+    SubtitleSelectionMode::Default,
+    SubtitleSelectionMode::Smart,
+    SubtitleSelectionMode::Always,
+    SubtitleSelectionMode::OnlyForced,
+    SubtitleSelectionMode::None,
+];
+
+const fn subtitle_mode_info(mode: SubtitleSelectionMode) -> (&'static str, &'static str) {
+    match mode {
+        SubtitleSelectionMode::Default => {
+            ("Default", "Honor default and forced subtitle stream flags")
+        }
+        SubtitleSelectionMode::Smart => (
+            "Smart",
+            "Full subtitles on foreign audio; forced only when audio matches",
+        ),
+        SubtitleSelectionMode::Always => (
+            "Always",
+            "Always enable preferred or first available subtitle track",
+        ),
+        SubtitleSelectionMode::OnlyForced => (
+            "Only Forced",
+            "Only display forced foreign-dialogue subtitle tracks",
+        ),
+        SubtitleSelectionMode::None => (
+            "None",
+            "Keep subtitles off unless manually selected during playback",
+        ),
+    }
+}
+
+const SUBTITLE_SIZE_OPTIONS: [(f32, &str, &str); 4] = [
+    (0.75, "75%", "Compact subtitle text"),
+    (1.00, "100%", "Default 10-foot TV subtitle size"),
+    (1.25, "125%", "Large subtitle text"),
+    (1.50, "150%", "Extra-large subtitle text"),
+];
+
+fn subtitle_size_index(scale: f32) -> usize {
+    SUBTITLE_SIZE_OPTIONS
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (a.0 - scale)
+                .abs()
+                .partial_cmp(&(b.0 - scale).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map_or(1, |(i, _)| i)
+}
+
+const SUBTITLE_BG_OPTIONS: [(f32, &str, &str); 5] = [
+    (
+        0.00,
+        "0% (None)",
+        "Transparent background with drop-shadow outline",
+    ),
+    (
+        0.25,
+        "25% (Low)",
+        "Subtle translucent backing box behind cues",
+    ),
+    (
+        0.50,
+        "50% (Medium)",
+        "Balanced semi-transparent subtitle box",
+    ),
+    (
+        0.75,
+        "75% (High)",
+        "High-contrast dark subtitle backing box",
+    ),
+    (1.00, "100% (Solid)", "Opaque black subtitle box"),
+];
+
+fn subtitle_bg_index(opacity: f32) -> usize {
+    SUBTITLE_BG_OPTIONS
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (a.0 - opacity)
+                .abs()
+                .partial_cmp(&(b.0 - opacity).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map_or(0, |(i, _)| i)
+}
+
+const SEGMENT_SKIP_OPTIONS: [SegmentSkipAction; 3] = [
+    SegmentSkipAction::AskToSkip,
+    SegmentSkipAction::AutoSkip,
+    SegmentSkipAction::None,
+];
+
+const fn segment_skip_info(action: SegmentSkipAction) -> (&'static str, &'static str) {
+    match action {
+        SegmentSkipAction::AskToSkip => {
+            ("Ask to Skip", "Show interactive Skip button during segment")
+        }
+        SegmentSkipAction::AutoSkip => (
+            "Auto Skip",
+            "Automatically seek past segment and show brief notice",
+        ),
+        SegmentSkipAction::None => ("None", "Play segment normally without skip prompts"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SettingsRowId {
     MaxStreamingBitrate,
+    PreferredAudioLanguage,
     PreferFmp4Hls,
+    AllowAv1,
+    AutoplayNextEpisode,
+    IntroSkipAction,
+    OutroSkipAction,
+    PreferredSubtitleLanguage,
+    SubtitleMode,
+    SubtitleSize,
+    SubtitleBackground,
     BurnSubtitles,
     ShowBackdrops,
+    ClearImageCache,
     SwitchUser,
     SwitchServer,
     SignOut,
 }
 
 impl SettingsRowId {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 17] = [
         Self::MaxStreamingBitrate,
+        Self::PreferredAudioLanguage,
         Self::PreferFmp4Hls,
+        Self::AllowAv1,
+        Self::AutoplayNextEpisode,
+        Self::IntroSkipAction,
+        Self::OutroSkipAction,
+        Self::PreferredSubtitleLanguage,
+        Self::SubtitleMode,
+        Self::SubtitleSize,
+        Self::SubtitleBackground,
         Self::BurnSubtitles,
         Self::ShowBackdrops,
+        Self::ClearImageCache,
         Self::SwitchUser,
         Self::SwitchServer,
         Self::SignOut,
@@ -166,9 +396,19 @@ impl SettingsRowId {
 
     pub const fn category(&self) -> SettingsCategory {
         match self {
-            Self::MaxStreamingBitrate | Self::PreferFmp4Hls => SettingsCategory::Playback,
-            Self::BurnSubtitles => SettingsCategory::Subtitles,
-            Self::ShowBackdrops => SettingsCategory::Display,
+            Self::MaxStreamingBitrate
+            | Self::PreferredAudioLanguage
+            | Self::PreferFmp4Hls
+            | Self::AllowAv1
+            | Self::AutoplayNextEpisode
+            | Self::IntroSkipAction
+            | Self::OutroSkipAction => SettingsCategory::Playback,
+            Self::PreferredSubtitleLanguage
+            | Self::SubtitleMode
+            | Self::SubtitleSize
+            | Self::SubtitleBackground
+            | Self::BurnSubtitles => SettingsCategory::Subtitles,
+            Self::ShowBackdrops | Self::ClearImageCache => SettingsCategory::Display,
             Self::SwitchUser | Self::SwitchServer | Self::SignOut => SettingsCategory::Account,
         }
     }
@@ -176,9 +416,19 @@ impl SettingsRowId {
     pub const fn label(&self) -> &'static str {
         match self {
             Self::MaxStreamingBitrate => "Max streaming bitrate",
+            Self::PreferredAudioLanguage => "Preferred audio language",
             Self::PreferFmp4Hls => "Prefer fMP4-HLS container",
+            Self::AllowAv1 => "Allow AV1 Direct Play",
+            Self::AutoplayNextEpisode => "Autoplay next episode",
+            Self::IntroSkipAction => "Intro skip",
+            Self::OutroSkipAction => "Outro skip",
+            Self::PreferredSubtitleLanguage => "Preferred subtitle language",
+            Self::SubtitleMode => "Subtitle mode",
+            Self::SubtitleSize => "Subtitle size",
+            Self::SubtitleBackground => "Subtitle background",
             Self::BurnSubtitles => "Burn subtitles",
             Self::ShowBackdrops => "Show backdrops",
+            Self::ClearImageCache => "Clear image cache",
             Self::SwitchUser => "Switch User",
             Self::SwitchServer => "Switch Server",
             Self::SignOut => "Sign Out",
@@ -190,15 +440,33 @@ impl SettingsRowId {
             Self::MaxStreamingBitrate => {
                 "Maximum video streaming quality before server transcoding"
             }
+            Self::PreferredAudioLanguage => {
+                "Default spoken language selected when multiple audio tracks exist"
+            }
             Self::PreferFmp4Hls => {
                 "Request fragmented MP4 segments for HLS streams to Direct Stream HEVC and HDR"
             }
+            Self::AllowAv1 => {
+                "Enable hardware AV1 Direct Play when supported by the display decoder"
+            }
+            Self::AutoplayNextEpisode => {
+                "Automatically start the next episode when playback reaches the end"
+            }
+            Self::IntroSkipAction => "Behavior when playback enters an opening credits segment",
+            Self::OutroSkipAction => "Behavior when playback enters an ending credits segment",
+            Self::PreferredSubtitleLanguage => {
+                "Language selected automatically by Default, Smart, and Always subtitle modes"
+            }
+            Self::SubtitleMode => "Automatic subtitle track selection rule when starting playback",
+            Self::SubtitleSize => "Scale factor applied to external text subtitles during playback",
+            Self::SubtitleBackground => "Background box opacity behind external text subtitles",
             Self::BurnSubtitles => {
                 "Choose when styled or bitmap subtitles are burned into video by the server"
             }
             Self::ShowBackdrops => {
                 "Display darkened fanart backdrops behind Home and Item Detail screens"
             }
+            Self::ClearImageCache => "Purge cached posters, backdrops, and decoded GPU textures",
             Self::SwitchUser => {
                 "Return to the user selection screen on the current Jellyfin server"
             }
@@ -224,6 +492,13 @@ pub struct SettingsInputResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PickerKind {
     Bitrate,
+    AudioLanguage,
+    IntroSkip,
+    OutroSkip,
+    SubtitleLanguage,
+    SubtitleMode,
+    SubtitleSize,
+    SubtitleBackground,
     BurnSubtitles,
 }
 
@@ -231,6 +506,33 @@ enum PickerKind {
 struct ActivePickerModal {
     kind: PickerKind,
     focused_option: usize,
+    scroll_offset: usize,
+}
+
+impl ActivePickerModal {
+    fn new(kind: PickerKind, focused_option: usize, total_count: usize) -> Self {
+        let mut m = Self {
+            kind,
+            focused_option: focused_option.min(total_count.saturating_sub(1)),
+            scroll_offset: 0,
+        };
+        m.sync_scroll(total_count);
+        m
+    }
+
+    fn sync_scroll(&mut self, total_count: usize) {
+        if total_count <= MODAL_MAX_VISIBLE_OPTIONS {
+            self.scroll_offset = 0;
+            return;
+        }
+        if self.focused_option < self.scroll_offset {
+            self.scroll_offset = self.focused_option;
+        } else if self.focused_option >= self.scroll_offset + MODAL_MAX_VISIBLE_OPTIONS {
+            self.scroll_offset = self.focused_option + 1 - MODAL_MAX_VISIBLE_OPTIONS;
+        }
+        let max_scroll = total_count.saturating_sub(MODAL_MAX_VISIBLE_OPTIONS);
+        self.scroll_offset = self.scroll_offset.min(max_scroll);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -252,7 +554,10 @@ pub struct SettingsScreen {
     focused_index: usize,
     row_focus_progress: [f32; SettingsRowId::ALL.len()],
     fmp4_toggle_anim: f32,
+    av1_toggle_anim: f32,
+    autoplay_toggle_anim: f32,
     backdrops_toggle_anim: f32,
+    cache_cleared_feedback_sec: f32,
     scroll_y: f32,
     target_scroll_y: f32,
     modal: Option<ActivePickerModal>,
@@ -282,6 +587,16 @@ impl SettingsScreen {
         header.set_focused_slot(HeaderFocusSlot::BackButton);
         let bitrate_preset = MaxBitratePreset::from_bps(settings.max_bitrate_bps);
         let fmp4_toggle_anim = if settings.prefer_fmp4_hls { 1.0 } else { 0.0 };
+        let av1_toggle_anim = if settings.allow_av1_direct_play {
+            1.0
+        } else {
+            0.0
+        };
+        let autoplay_toggle_anim = if settings.autoplay_next_episode {
+            1.0
+        } else {
+            0.0
+        };
         let backdrops_toggle_anim = if settings.enable_backdrops { 1.0 } else { 0.0 };
         let mut row_focus_progress = [0.0; SettingsRowId::ALL.len()];
         row_focus_progress[0] = 1.0;
@@ -294,7 +609,10 @@ impl SettingsScreen {
             focused_index: 0,
             row_focus_progress,
             fmp4_toggle_anim,
+            av1_toggle_anim,
+            autoplay_toggle_anim,
             backdrops_toggle_anim,
+            cache_cleared_feedback_sec: 0.0,
             scroll_y: 0.0,
             target_scroll_y: 0.0,
             modal: None,
@@ -333,6 +651,16 @@ impl SettingsScreen {
     pub fn set_settings(&mut self, settings: UserSettings) {
         self.bitrate_preset = MaxBitratePreset::from_bps(settings.max_bitrate_bps);
         self.fmp4_toggle_anim = if settings.prefer_fmp4_hls { 1.0 } else { 0.0 };
+        self.av1_toggle_anim = if settings.allow_av1_direct_play {
+            1.0
+        } else {
+            0.0
+        };
+        self.autoplay_toggle_anim = if settings.autoplay_next_episode {
+            1.0
+        } else {
+            0.0
+        };
         self.backdrops_toggle_anim = if settings.enable_backdrops { 1.0 } else { 0.0 };
         self.settings = settings;
     }
@@ -389,6 +717,16 @@ impl SettingsScreen {
         } else {
             0.0
         };
+        let av1_tgt = if self.settings.allow_av1_direct_play {
+            1.0
+        } else {
+            0.0
+        };
+        let autoplay_tgt = if self.settings.autoplay_next_episode {
+            1.0
+        } else {
+            0.0
+        };
         let bg_tgt = if self.settings.enable_backdrops {
             1.0
         } else {
@@ -396,7 +734,10 @@ impl SettingsScreen {
         };
         let modal_tgt = if self.modal.is_some() { 1.0 } else { 0.0 };
         self.is_scrolling()
+            || self.cache_cleared_feedback_sec > 0.0
             || (self.fmp4_toggle_anim - fmp4_tgt).abs() > 0.005
+            || (self.av1_toggle_anim - av1_tgt).abs() > 0.005
+            || (self.autoplay_toggle_anim - autoplay_tgt).abs() > 0.005
             || (self.backdrops_toggle_anim - bg_tgt).abs() > 0.005
             || (self.modal_anim - modal_tgt).abs() > 0.005
             || self
@@ -420,6 +761,9 @@ impl SettingsScreen {
 
     pub fn tick(&mut self, dt_sec: f32) -> Vec<AppAction> {
         let dt = dt_sec.max(0.0);
+        if self.cache_cleared_feedback_sec > 0.0 {
+            self.cache_cleared_feedback_sec = (self.cache_cleared_feedback_sec - dt).max(0.0);
+        }
         self.header
             .tick(dt, self.focus_in_header && self.modal.is_none());
         for (idx, prog) in self.row_focus_progress.iter_mut().enumerate() {
@@ -428,6 +772,16 @@ impl SettingsScreen {
         }
         self.fmp4_toggle_anim =
             step_focus_progress(self.fmp4_toggle_anim, self.settings.prefer_fmp4_hls, dt);
+        self.av1_toggle_anim = step_focus_progress(
+            self.av1_toggle_anim,
+            self.settings.allow_av1_direct_play,
+            dt,
+        );
+        self.autoplay_toggle_anim = step_focus_progress(
+            self.autoplay_toggle_anim,
+            self.settings.autoplay_next_episode,
+            dt,
+        );
         self.backdrops_toggle_anim = step_focus_progress(
             self.backdrops_toggle_anim,
             self.settings.enable_backdrops,
@@ -490,12 +844,80 @@ impl SettingsScreen {
         self.target_scroll_y = next.clamp(0.0, (total_h - LOGICAL_HEIGHT).max(0.0));
     }
 
+    const fn modal_title(kind: PickerKind) -> &'static str {
+        match kind {
+            PickerKind::Bitrate => "Max streaming bitrate",
+            PickerKind::AudioLanguage => "Preferred audio language",
+            PickerKind::IntroSkip => "Intro skip",
+            PickerKind::OutroSkip => "Outro skip",
+            PickerKind::SubtitleLanguage => "Preferred subtitle language",
+            PickerKind::SubtitleMode => "Subtitle mode",
+            PickerKind::SubtitleSize => "Subtitle size",
+            PickerKind::SubtitleBackground => "Subtitle background",
+            PickerKind::BurnSubtitles => "Burn subtitles",
+        }
+    }
+
     fn modal_options(&self, kind: PickerKind) -> Vec<(&'static str, &'static str, bool)> {
         match kind {
             PickerKind::Bitrate => MaxBitratePreset::ALL
                 .iter()
                 .map(|p| (p.label(), p.detail(), *p == self.bitrate_preset))
                 .collect(),
+            PickerKind::AudioLanguage => {
+                let sel = language_option_index(self.settings.preferred_audio_language.as_deref());
+                LANGUAGE_OPTIONS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, l, d))| (*l, *d, i == sel))
+                    .collect()
+            }
+            PickerKind::IntroSkip => SEGMENT_SKIP_OPTIONS
+                .iter()
+                .map(|a| {
+                    let (l, d) = segment_skip_info(*a);
+                    (l, d, *a == self.settings.segment_actions.intro)
+                })
+                .collect(),
+            PickerKind::OutroSkip => SEGMENT_SKIP_OPTIONS
+                .iter()
+                .map(|a| {
+                    let (l, d) = segment_skip_info(*a);
+                    (l, d, *a == self.settings.segment_actions.outro)
+                })
+                .collect(),
+            PickerKind::SubtitleLanguage => {
+                let sel =
+                    language_option_index(self.settings.preferred_subtitle_language.as_deref());
+                LANGUAGE_OPTIONS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, l, d))| (*l, *d, i == sel))
+                    .collect()
+            }
+            PickerKind::SubtitleMode => SUBTITLE_MODE_OPTIONS
+                .iter()
+                .map(|m| {
+                    let (l, d) = subtitle_mode_info(*m);
+                    (l, d, *m == self.settings.subtitle_mode)
+                })
+                .collect(),
+            PickerKind::SubtitleSize => {
+                let sel = subtitle_size_index(self.settings.subtitle_appearance.font_scale);
+                SUBTITLE_SIZE_OPTIONS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, l, d))| (*l, *d, i == sel))
+                    .collect()
+            }
+            PickerKind::SubtitleBackground => {
+                let sel = subtitle_bg_index(self.settings.subtitle_appearance.background_opacity);
+                SUBTITLE_BG_OPTIONS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, l, d))| (*l, *d, i == sel))
+                    .collect()
+            }
             PickerKind::BurnSubtitles => BURN_SUBTITLES_OPTIONS
                 .iter()
                 .map(|m| {
@@ -507,17 +929,24 @@ impl SettingsScreen {
     }
 
     fn modal_sheet_rect(option_count: usize) -> UiRect {
-        let (w, h) = (720.0, 92.0 + (option_count as f32) * 70.0 + 24.0);
+        let vis = option_count.clamp(1, MODAL_MAX_VISIBLE_OPTIONS);
+        let (w, h) = (740.0, 92.0 + (vis as f32) * 70.0 + 24.0);
         UiRect::new((LOGICAL_WIDTH - w) * 0.5, (LOGICAL_HEIGHT - h) * 0.5, w, h)
     }
 
-    fn modal_option_rect(sheet: UiRect, idx: usize) -> UiRect {
+    fn modal_option_rect(sheet: UiRect, vis_slot: usize) -> UiRect {
         UiRect::new(
             sheet.x + 24.0,
-            sheet.y + 88.0 + (idx as f32) * 70.0,
+            sheet.y + 88.0 + (vis_slot as f32) * 70.0,
             sheet.w - 48.0,
             64.0,
         )
+    }
+
+    fn open_picker(&mut self, kind: PickerKind, selected_idx: usize) {
+        let total = self.modal_options(kind).len();
+        self.modal = Some(ActivePickerModal::new(kind, selected_idx, total));
+        self.modal_anim = 0.25;
     }
 
     fn save_action(&self) -> AppAction {
@@ -538,6 +967,77 @@ impl SettingsScreen {
         }
     }
 
+    fn select_audio_language(&mut self, idx: usize) -> Vec<AppAction> {
+        let next = LANGUAGE_OPTIONS
+            .get(idx)
+            .and_then(|(c, _, _)| c.map(str::to_string));
+        if normalize_lang_code(self.settings.preferred_audio_language.as_deref()) != next {
+            self.settings.preferred_audio_language = next;
+            vec![self.save_action()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn select_subtitle_language(&mut self, idx: usize) -> Vec<AppAction> {
+        let next = LANGUAGE_OPTIONS
+            .get(idx)
+            .and_then(|(c, _, _)| c.map(str::to_string));
+        if normalize_lang_code(self.settings.preferred_subtitle_language.as_deref()) != next {
+            self.settings.preferred_subtitle_language = next;
+            vec![self.save_action()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn select_subtitle_mode(&mut self, mode: SubtitleSelectionMode) -> Vec<AppAction> {
+        if self.settings.subtitle_mode != mode {
+            self.settings.subtitle_mode = mode;
+            vec![self.save_action()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn select_subtitle_size(&mut self, idx: usize) -> Vec<AppAction> {
+        let scale = SUBTITLE_SIZE_OPTIONS.get(idx).map_or(1.0, |(s, _, _)| *s);
+        if (self.settings.subtitle_appearance.font_scale - scale).abs() > 1e-4 {
+            self.settings.subtitle_appearance.font_scale = scale;
+            vec![self.save_action()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn select_subtitle_bg(&mut self, idx: usize) -> Vec<AppAction> {
+        let op = SUBTITLE_BG_OPTIONS.get(idx).map_or(0.0, |(o, _, _)| *o);
+        if (self.settings.subtitle_appearance.background_opacity - op).abs() > 1e-4 {
+            self.settings.subtitle_appearance.background_opacity = op;
+            vec![self.save_action()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn select_intro_skip(&mut self, action: SegmentSkipAction) -> Vec<AppAction> {
+        if self.settings.segment_actions.intro != action {
+            self.settings.segment_actions.intro = action;
+            vec![self.save_action()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn select_outro_skip(&mut self, action: SegmentSkipAction) -> Vec<AppAction> {
+        if self.settings.segment_actions.outro != action {
+            self.settings.segment_actions.outro = action;
+            vec![self.save_action()]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn select_burn_mode(&mut self, mode: BurnSubtitlesMode) -> Vec<AppAction> {
         if self.settings.burn_subtitles != mode {
             self.settings.burn_subtitles = mode;
@@ -552,6 +1052,18 @@ impl SettingsScreen {
             PickerKind::Bitrate => {
                 self.select_bitrate(MaxBitratePreset::ALL.get(idx).copied().unwrap_or_default())
             }
+            PickerKind::AudioLanguage => self.select_audio_language(idx),
+            PickerKind::IntroSkip => {
+                self.select_intro_skip(SEGMENT_SKIP_OPTIONS.get(idx).copied().unwrap_or_default())
+            }
+            PickerKind::OutroSkip => {
+                self.select_outro_skip(SEGMENT_SKIP_OPTIONS.get(idx).copied().unwrap_or_default())
+            }
+            PickerKind::SubtitleLanguage => self.select_subtitle_language(idx),
+            PickerKind::SubtitleMode => self
+                .select_subtitle_mode(SUBTITLE_MODE_OPTIONS.get(idx).copied().unwrap_or_default()),
+            PickerKind::SubtitleSize => self.select_subtitle_size(idx),
+            PickerKind::SubtitleBackground => self.select_subtitle_bg(idx),
             PickerKind::BurnSubtitles => {
                 self.select_burn_mode(BURN_SUBTITLES_OPTIONS.get(idx).copied().unwrap_or_default())
             }
@@ -559,27 +1071,84 @@ impl SettingsScreen {
     }
 
     fn step_row_horizontal(&mut self, row: SettingsRowId, delta: isize) -> Vec<AppAction> {
+        let clamp_step = |cur: usize, len: usize| -> usize {
+            (cur as isize + delta).clamp(0, (len.saturating_sub(1)) as isize) as usize
+        };
         match row {
             SettingsRowId::MaxStreamingBitrate => {
                 let cur = MaxBitratePreset::ALL
                     .iter()
                     .position(|p| *p == self.bitrate_preset)
                     .unwrap_or(2);
-                let next =
-                    (cur as isize + delta).clamp(0, (MaxBitratePreset::ALL.len() - 1) as isize);
-                self.select_bitrate(MaxBitratePreset::ALL[next as usize])
+                self.select_bitrate(
+                    MaxBitratePreset::ALL[clamp_step(cur, MaxBitratePreset::ALL.len())],
+                )
+            }
+            SettingsRowId::PreferredAudioLanguage => {
+                let cur = language_option_index(self.settings.preferred_audio_language.as_deref());
+                self.select_audio_language(clamp_step(cur, LANGUAGE_OPTIONS.len()))
+            }
+            SettingsRowId::IntroSkipAction => {
+                let cur = SEGMENT_SKIP_OPTIONS
+                    .iter()
+                    .position(|a| *a == self.settings.segment_actions.intro)
+                    .unwrap_or(0);
+                self.select_intro_skip(
+                    SEGMENT_SKIP_OPTIONS[clamp_step(cur, SEGMENT_SKIP_OPTIONS.len())],
+                )
+            }
+            SettingsRowId::OutroSkipAction => {
+                let cur = SEGMENT_SKIP_OPTIONS
+                    .iter()
+                    .position(|a| *a == self.settings.segment_actions.outro)
+                    .unwrap_or(0);
+                self.select_outro_skip(
+                    SEGMENT_SKIP_OPTIONS[clamp_step(cur, SEGMENT_SKIP_OPTIONS.len())],
+                )
+            }
+            SettingsRowId::PreferredSubtitleLanguage => {
+                let cur =
+                    language_option_index(self.settings.preferred_subtitle_language.as_deref());
+                self.select_subtitle_language(clamp_step(cur, LANGUAGE_OPTIONS.len()))
+            }
+            SettingsRowId::SubtitleMode => {
+                let cur = SUBTITLE_MODE_OPTIONS
+                    .iter()
+                    .position(|m| *m == self.settings.subtitle_mode)
+                    .unwrap_or(0);
+                self.select_subtitle_mode(
+                    SUBTITLE_MODE_OPTIONS[clamp_step(cur, SUBTITLE_MODE_OPTIONS.len())],
+                )
+            }
+            SettingsRowId::SubtitleSize => {
+                let cur = subtitle_size_index(self.settings.subtitle_appearance.font_scale);
+                self.select_subtitle_size(clamp_step(cur, SUBTITLE_SIZE_OPTIONS.len()))
+            }
+            SettingsRowId::SubtitleBackground => {
+                let cur = subtitle_bg_index(self.settings.subtitle_appearance.background_opacity);
+                self.select_subtitle_bg(clamp_step(cur, SUBTITLE_BG_OPTIONS.len()))
             }
             SettingsRowId::BurnSubtitles => {
                 let cur = BURN_SUBTITLES_OPTIONS
                     .iter()
                     .position(|m| *m == self.settings.burn_subtitles)
                     .unwrap_or(2);
-                let next =
-                    (cur as isize + delta).clamp(0, (BURN_SUBTITLES_OPTIONS.len() - 1) as isize);
-                self.select_burn_mode(BURN_SUBTITLES_OPTIONS[next as usize])
+                self.select_burn_mode(
+                    BURN_SUBTITLES_OPTIONS[clamp_step(cur, BURN_SUBTITLES_OPTIONS.len())],
+                )
             }
             SettingsRowId::PreferFmp4Hls if self.settings.prefer_fmp4_hls != (delta > 0) => {
                 self.settings.prefer_fmp4_hls = delta > 0;
+                vec![self.save_action()]
+            }
+            SettingsRowId::AllowAv1 if self.settings.allow_av1_direct_play != (delta > 0) => {
+                self.settings.allow_av1_direct_play = delta > 0;
+                vec![self.save_action()]
+            }
+            SettingsRowId::AutoplayNextEpisode
+                if self.settings.autoplay_next_episode != (delta > 0) =>
+            {
+                self.settings.autoplay_next_episode = delta > 0;
                 vec![self.save_action()]
             }
             SettingsRowId::ShowBackdrops if self.settings.enable_backdrops != (delta > 0) => {
@@ -597,11 +1166,52 @@ impl SettingsScreen {
                     .iter()
                     .position(|p| *p == self.bitrate_preset)
                     .unwrap_or(2);
-                self.modal = Some(ActivePickerModal {
-                    kind: PickerKind::Bitrate,
-                    focused_option: idx,
-                });
-                self.modal_anim = 0.25;
+                self.open_picker(PickerKind::Bitrate, idx);
+                Vec::new()
+            }
+            SettingsRowId::PreferredAudioLanguage => {
+                let idx = language_option_index(self.settings.preferred_audio_language.as_deref());
+                self.open_picker(PickerKind::AudioLanguage, idx);
+                Vec::new()
+            }
+            SettingsRowId::IntroSkipAction => {
+                let idx = SEGMENT_SKIP_OPTIONS
+                    .iter()
+                    .position(|a| *a == self.settings.segment_actions.intro)
+                    .unwrap_or(0);
+                self.open_picker(PickerKind::IntroSkip, idx);
+                Vec::new()
+            }
+            SettingsRowId::OutroSkipAction => {
+                let idx = SEGMENT_SKIP_OPTIONS
+                    .iter()
+                    .position(|a| *a == self.settings.segment_actions.outro)
+                    .unwrap_or(0);
+                self.open_picker(PickerKind::OutroSkip, idx);
+                Vec::new()
+            }
+            SettingsRowId::PreferredSubtitleLanguage => {
+                let idx =
+                    language_option_index(self.settings.preferred_subtitle_language.as_deref());
+                self.open_picker(PickerKind::SubtitleLanguage, idx);
+                Vec::new()
+            }
+            SettingsRowId::SubtitleMode => {
+                let idx = SUBTITLE_MODE_OPTIONS
+                    .iter()
+                    .position(|m| *m == self.settings.subtitle_mode)
+                    .unwrap_or(0);
+                self.open_picker(PickerKind::SubtitleMode, idx);
+                Vec::new()
+            }
+            SettingsRowId::SubtitleSize => {
+                let idx = subtitle_size_index(self.settings.subtitle_appearance.font_scale);
+                self.open_picker(PickerKind::SubtitleSize, idx);
+                Vec::new()
+            }
+            SettingsRowId::SubtitleBackground => {
+                let idx = subtitle_bg_index(self.settings.subtitle_appearance.background_opacity);
+                self.open_picker(PickerKind::SubtitleBackground, idx);
                 Vec::new()
             }
             SettingsRowId::BurnSubtitles => {
@@ -609,20 +1219,28 @@ impl SettingsScreen {
                     .iter()
                     .position(|m| *m == self.settings.burn_subtitles)
                     .unwrap_or(2);
-                self.modal = Some(ActivePickerModal {
-                    kind: PickerKind::BurnSubtitles,
-                    focused_option: idx,
-                });
-                self.modal_anim = 0.25;
+                self.open_picker(PickerKind::BurnSubtitles, idx);
                 Vec::new()
             }
             SettingsRowId::PreferFmp4Hls => {
                 self.settings.prefer_fmp4_hls = !self.settings.prefer_fmp4_hls;
                 vec![self.save_action()]
             }
+            SettingsRowId::AllowAv1 => {
+                self.settings.allow_av1_direct_play = !self.settings.allow_av1_direct_play;
+                vec![self.save_action()]
+            }
+            SettingsRowId::AutoplayNextEpisode => {
+                self.settings.autoplay_next_episode = !self.settings.autoplay_next_episode;
+                vec![self.save_action()]
+            }
             SettingsRowId::ShowBackdrops => {
                 self.settings.enable_backdrops = !self.settings.enable_backdrops;
                 vec![self.save_action()]
+            }
+            SettingsRowId::ClearImageCache => {
+                self.cache_cleared_feedback_sec = CACHE_CLEARED_FEEDBACK_SEC;
+                vec![AppAction::ClearImageCache]
             }
             SettingsRowId::SwitchUser => vec![AppAction::SwitchUser],
             SettingsRowId::SwitchServer => vec![AppAction::SwitchServer],
@@ -635,6 +1253,9 @@ impl SettingsScreen {
             return SettingsInputResult::default();
         };
         let count = self.modal_options(modal_state.kind).len();
+        let vis_count = count
+            .saturating_sub(modal_state.scroll_offset)
+            .min(MODAL_MAX_VISIBLE_OPTIONS);
         let sheet = Self::modal_sheet_rect(count);
         match event {
             InputEvent::KeyDown { key, .. } => match key {
@@ -642,6 +1263,7 @@ impl SettingsScreen {
                 KeyCode::Up => {
                     if let Some(m) = &mut self.modal {
                         m.focused_option = m.focused_option.saturating_sub(1);
+                        m.sync_scroll(count);
                     }
                 }
                 KeyCode::Down => {
@@ -649,6 +1271,7 @@ impl SettingsScreen {
                         if m.focused_option + 1 < count {
                             m.focused_option += 1;
                         }
+                        m.sync_scroll(count);
                     }
                 }
                 KeyCode::Ok => {
@@ -661,12 +1284,25 @@ impl SettingsScreen {
                 }
                 _ => {}
             },
+            InputEvent::PointerWheel { delta_y, .. } => {
+                if count > 0 {
+                    if let Some(m) = &mut self.modal {
+                        if *delta_y < -0.1 && m.focused_option + 1 < count {
+                            m.focused_option += 1;
+                            m.sync_scroll(count);
+                        } else if *delta_y > 0.1 {
+                            m.focused_option = m.focused_option.saturating_sub(1);
+                            m.sync_scroll(count);
+                        }
+                    }
+                }
+            }
             InputEvent::PointerMove { x, y, .. } => {
-                if let Some(i) =
-                    (0..count).find(|&i| Self::modal_option_rect(sheet, i).contains(*x, *y))
+                if let Some(slot) =
+                    (0..vis_count).find(|&s| Self::modal_option_rect(sheet, s).contains(*x, *y))
                 {
                     if let Some(m) = &mut self.modal {
-                        m.focused_option = i;
+                        m.focused_option = (m.scroll_offset + slot).min(count.saturating_sub(1));
                     }
                 }
             }
@@ -677,12 +1313,13 @@ impl SettingsScreen {
             } => {
                 if !sheet.contains(*x, *y) {
                     self.modal = None;
-                } else if let Some(i) =
-                    (0..count).find(|&i| Self::modal_option_rect(sheet, i).contains(*x, *y))
+                } else if let Some(slot) =
+                    (0..vis_count).find(|&s| Self::modal_option_rect(sheet, s).contains(*x, *y))
                 {
+                    let chosen = (modal_state.scroll_offset + slot).min(count.saturating_sub(1));
                     self.modal = None;
                     return SettingsInputResult {
-                        actions: self.commit_modal_choice(modal_state.kind, i),
+                        actions: self.commit_modal_choice(modal_state.kind, chosen),
                         signal: None,
                     };
                 }
@@ -855,14 +1492,15 @@ impl SettingsScreen {
         let (layouts, _) = self.compute_layout();
 
         // Pass 1: all visible SDF surfaces (account banner + row cards + pills/switches).
+        let mut visible_banner_rect: Option<UiRect> = None;
         for item in &layouts {
             if let Some(banner_y) = item.account_banner_y {
                 let draw_y = banner_y - self.scroll_y;
                 if draw_y + ACCOUNT_BANNER_HEIGHT > -40.0 && draw_y < LOGICAL_HEIGHT + 40.0 {
-                    self.render_account_banner_quads(
-                        canvas,
-                        UiRect::new(CONTENT_X, draw_y, CONTENT_WIDTH, ACCOUNT_BANNER_HEIGHT),
-                    );
+                    let brect =
+                        UiRect::new(CONTENT_X, draw_y, CONTENT_WIDTH, ACCOUNT_BANNER_HEIGHT);
+                    self.render_account_banner_quads(canvas, brect);
+                    visible_banner_rect = Some(brect);
                 }
             }
             let row_y = item.rect.y - self.scroll_y;
@@ -875,6 +1513,21 @@ impl SettingsScreen {
                     .unwrap_or(0.0);
                 self.render_row_quads(canvas, item.row, vis_rect, f_prog);
             }
+        }
+
+        // Optional resident avatar image pass between SDF batch and text batch.
+        let mut banner_avatar_drawn = false;
+        if let (Some(brect), Some(avatar_key)) =
+            (visible_banner_rect, self.header.user_avatar_cache_key())
+        {
+            let badge_d = 48.0;
+            let badge_rect = UiRect::new(
+                brect.x + 22.0,
+                brect.y + (brect.h - badge_d) * 0.5,
+                badge_d,
+                badge_d,
+            );
+            banner_avatar_drawn = canvas.draw_image(badge_rect, &avatar_key, badge_d * 0.5, 1.0);
         }
 
         // Pass 2: all visible text labels.
@@ -895,6 +1548,7 @@ impl SettingsScreen {
                     self.render_account_banner_text(
                         canvas,
                         UiRect::new(CONTENT_X, draw_y, CONTENT_WIDTH, ACCOUNT_BANNER_HEIGHT),
+                        !banner_avatar_drawn,
                     );
                 }
             }
@@ -962,7 +1616,12 @@ impl SettingsScreen {
         );
     }
 
-    fn render_account_banner_text(&self, canvas: &mut dyn ScreenCanvas, rect: UiRect) {
+    fn render_account_banner_text(
+        &self,
+        canvas: &mut dyn ScreenCanvas,
+        rect: UiRect,
+        draw_initial_fallback: bool,
+    ) {
         let (username, server_line, _) = self.account_banner_info();
         let badge_d = 48.0;
         let badge_rect = UiRect::new(
@@ -971,17 +1630,19 @@ impl SettingsScreen {
             badge_d,
             badge_d,
         );
-        let initial = username
-            .chars()
-            .find(|c| !c.is_whitespace())
-            .map(|c| c.to_uppercase().to_string())
-            .unwrap_or_else(|| "U".to_string());
-        canvas.draw_text(
-            (badge_rect.center().0, badge_rect.y + 11.0),
-            &initial,
-            TextStyle::new(20.0, TvColors::TEXT_PRIMARY, FontWeight::Bold)
-                .with_align(TextAlign::Center),
-        );
+        if draw_initial_fallback {
+            let initial = username
+                .chars()
+                .find(|c| !c.is_whitespace())
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "U".to_string());
+            canvas.draw_text(
+                (badge_rect.center().0, badge_rect.y + 11.0),
+                &initial,
+                TextStyle::new(20.0, TvColors::TEXT_PRIMARY, FontWeight::Bold)
+                    .with_align(TextAlign::Center),
+            );
+        }
         let text_x = badge_rect.right() + 18.0;
         canvas.draw_text(
             (text_x, rect.y + 14.0),
@@ -1021,7 +1682,15 @@ impl SettingsScreen {
         );
 
         match row {
-            SettingsRowId::MaxStreamingBitrate | SettingsRowId::BurnSubtitles => {
+            SettingsRowId::MaxStreamingBitrate
+            | SettingsRowId::PreferredAudioLanguage
+            | SettingsRowId::IntroSkipAction
+            | SettingsRowId::OutroSkipAction
+            | SettingsRowId::PreferredSubtitleLanguage
+            | SettingsRowId::SubtitleMode
+            | SettingsRowId::SubtitleSize
+            | SettingsRowId::SubtitleBackground
+            | SettingsRowId::BurnSubtitles => {
                 let (pill_w, pill_h) = (276.0, 44.0);
                 let pill_rect = UiRect::new(
                     draw_rect.right() - pill_w - 24.0,
@@ -1035,6 +1704,17 @@ impl SettingsScreen {
             SettingsRowId::PreferFmp4Hls => {
                 self.render_toggle_switch_quads(canvas, draw_rect, self.fmp4_toggle_anim, eased);
             }
+            SettingsRowId::AllowAv1 => {
+                self.render_toggle_switch_quads(canvas, draw_rect, self.av1_toggle_anim, eased);
+            }
+            SettingsRowId::AutoplayNextEpisode => {
+                self.render_toggle_switch_quads(
+                    canvas,
+                    draw_rect,
+                    self.autoplay_toggle_anim,
+                    eased,
+                );
+            }
             SettingsRowId::ShowBackdrops => {
                 self.render_toggle_switch_quads(
                     canvas,
@@ -1043,7 +1723,10 @@ impl SettingsScreen {
                     eased,
                 );
             }
-            SettingsRowId::SwitchUser | SettingsRowId::SwitchServer | SettingsRowId::SignOut => {
+            SettingsRowId::ClearImageCache
+            | SettingsRowId::SwitchUser
+            | SettingsRowId::SwitchServer
+            | SettingsRowId::SignOut => {
                 let (pill_w, pill_h) = (196.0, 44.0);
                 let pill_rect = UiRect::new(
                     draw_rect.right() - pill_w - 24.0,
@@ -1103,6 +1786,73 @@ impl SettingsScreen {
                     eased,
                 );
             }
+            SettingsRowId::PreferredAudioLanguage => {
+                let label =
+                    language_display_label(self.settings.preferred_audio_language.as_deref());
+                self.render_selector_pill_text(
+                    canvas,
+                    draw_rect,
+                    &format!("<   {label}   >"),
+                    eased,
+                );
+            }
+            SettingsRowId::IntroSkipAction => {
+                let (label, _) = segment_skip_info(self.settings.segment_actions.intro);
+                self.render_selector_pill_text(
+                    canvas,
+                    draw_rect,
+                    &format!("<   {label}   >"),
+                    eased,
+                );
+            }
+            SettingsRowId::OutroSkipAction => {
+                let (label, _) = segment_skip_info(self.settings.segment_actions.outro);
+                self.render_selector_pill_text(
+                    canvas,
+                    draw_rect,
+                    &format!("<   {label}   >"),
+                    eased,
+                );
+            }
+            SettingsRowId::PreferredSubtitleLanguage => {
+                let label =
+                    language_display_label(self.settings.preferred_subtitle_language.as_deref());
+                self.render_selector_pill_text(
+                    canvas,
+                    draw_rect,
+                    &format!("<   {label}   >"),
+                    eased,
+                );
+            }
+            SettingsRowId::SubtitleMode => {
+                let (label, _) = subtitle_mode_info(self.settings.subtitle_mode);
+                self.render_selector_pill_text(
+                    canvas,
+                    draw_rect,
+                    &format!("<   {label}   >"),
+                    eased,
+                );
+            }
+            SettingsRowId::SubtitleSize => {
+                let idx = subtitle_size_index(self.settings.subtitle_appearance.font_scale);
+                let label = SUBTITLE_SIZE_OPTIONS[idx].1;
+                self.render_selector_pill_text(
+                    canvas,
+                    draw_rect,
+                    &format!("<   {label}   >"),
+                    eased,
+                );
+            }
+            SettingsRowId::SubtitleBackground => {
+                let idx = subtitle_bg_index(self.settings.subtitle_appearance.background_opacity);
+                let label = SUBTITLE_BG_OPTIONS[idx].1;
+                self.render_selector_pill_text(
+                    canvas,
+                    draw_rect,
+                    &format!("<   {label}   >"),
+                    eased,
+                );
+            }
             SettingsRowId::BurnSubtitles => {
                 let (label, _) = burn_mode_info(self.settings.burn_subtitles);
                 self.render_selector_pill_text(
@@ -1115,8 +1865,30 @@ impl SettingsScreen {
             SettingsRowId::PreferFmp4Hls => {
                 self.render_toggle_switch_text(canvas, draw_rect, self.settings.prefer_fmp4_hls);
             }
+            SettingsRowId::AllowAv1 => {
+                self.render_toggle_switch_text(
+                    canvas,
+                    draw_rect,
+                    self.settings.allow_av1_direct_play,
+                );
+            }
+            SettingsRowId::AutoplayNextEpisode => {
+                self.render_toggle_switch_text(
+                    canvas,
+                    draw_rect,
+                    self.settings.autoplay_next_episode,
+                );
+            }
             SettingsRowId::ShowBackdrops => {
                 self.render_toggle_switch_text(canvas, draw_rect, self.settings.enable_backdrops);
+            }
+            SettingsRowId::ClearImageCache => {
+                let pill_label = if self.cache_cleared_feedback_sec > 0.0 {
+                    "Cache Cleared"
+                } else {
+                    "Clear Cache"
+                };
+                self.render_action_pill_text(canvas, draw_rect, pill_label, false, eased);
             }
             SettingsRowId::SwitchUser | SettingsRowId::SwitchServer | SettingsRowId::SignOut => {
                 self.render_action_pill_text(canvas, draw_rect, row.label(), is_destructive, eased);
@@ -1242,11 +2014,9 @@ impl SettingsScreen {
         );
 
         let options = self.modal_options(modal.kind);
-        let title = match modal.kind {
-            PickerKind::Bitrate => "Max streaming bitrate",
-            PickerKind::BurnSubtitles => "Burn subtitles",
-        };
-        let sheet = Self::modal_sheet_rect(options.len());
+        let title = Self::modal_title(modal.kind);
+        let total = options.len();
+        let sheet = Self::modal_sheet_rect(total);
         canvas.draw_quad(
             sheet,
             QuadStyle::solid(TvColors::BG_PAPER, 10.0)
@@ -1257,10 +2027,25 @@ impl SettingsScreen {
             UiRect::new(sheet.x + 24.0, sheet.y + 68.0, sheet.w - 48.0, 1.0),
             QuadStyle::solid(TvColors::DIVIDER, 0.0),
         );
+        canvas.draw_text(
+            (sheet.x + 28.0, sheet.y + 24.0),
+            title,
+            TextStyle::new(24.0, TvColors::TEXT_PRIMARY, FontWeight::Bold),
+        );
 
-        for (i, &(_, _, is_selected)) in options.iter().enumerate() {
-            let opt_rect = Self::modal_option_rect(sheet, i);
-            let is_focused = i == modal.focused_option;
+        let end = (modal.scroll_offset + MODAL_MAX_VISIBLE_OPTIONS).min(total);
+        let list_clip = UiRect::new(
+            sheet.x + 16.0,
+            sheet.y + 82.0,
+            sheet.w - 32.0,
+            sheet.h - 98.0,
+        );
+        canvas.push_clip(list_clip);
+
+        for (slot, idx) in (modal.scroll_offset..end).enumerate() {
+            let (_, _, is_selected) = options[idx];
+            let opt_rect = Self::modal_option_rect(sheet, slot);
+            let is_focused = idx == modal.focused_option;
             if is_focused {
                 canvas.draw_quad(opt_rect, QuadStyle::solid(TvColors::ACCENT, 6.0));
             } else if is_selected {
@@ -1281,15 +2066,26 @@ impl SettingsScreen {
                 );
             }
         }
-
-        canvas.draw_text(
-            (sheet.x + 28.0, sheet.y + 24.0),
-            title,
-            TextStyle::new(24.0, TvColors::TEXT_PRIMARY, FontWeight::Bold),
-        );
-        for (i, &(opt_label, opt_detail, _)) in options.iter().enumerate() {
-            let opt_rect = Self::modal_option_rect(sheet, i);
-            let is_focused = i == modal.focused_option;
+        if total > MODAL_MAX_VISIBLE_OPTIONS {
+            let track_h = MODAL_MAX_VISIBLE_OPTIONS as f32 * 70.0 - 6.0;
+            let track_y = sheet.y + 88.0;
+            let track_x = sheet.right() - 14.0;
+            canvas.draw_quad(
+                UiRect::new(track_x, track_y, 4.0, track_h),
+                QuadStyle::solid(TvColors::DIVIDER, 2.0),
+            );
+            let thumb_h = (track_h * (MODAL_MAX_VISIBLE_OPTIONS as f32 / total as f32)).max(28.0);
+            let max_scroll = (total - MODAL_MAX_VISIBLE_OPTIONS) as f32;
+            let thumb_y = track_y + (track_h - thumb_h) * (modal.scroll_offset as f32 / max_scroll);
+            canvas.draw_quad(
+                UiRect::new(track_x, thumb_y, 4.0, thumb_h),
+                QuadStyle::solid(TvColors::ACCENT, 2.0),
+            );
+        }
+        for (slot, idx) in (modal.scroll_offset..end).enumerate() {
+            let (opt_label, opt_detail, _) = options[idx];
+            let opt_rect = Self::modal_option_rect(sheet, slot);
+            let is_focused = idx == modal.focused_option;
             let (primary_col, secondary_col) = if is_focused {
                 (TvColors::ACCENT_CONTRAST, UiColor::rgba(0, 0, 0, 185))
             } else {
@@ -1309,6 +2105,8 @@ impl SettingsScreen {
                     .with_max_width(opt_rect.w - 66.0),
             );
         }
+
+        canvas.pop_clip();
     }
 }
 
@@ -1361,29 +2159,125 @@ mod tests {
         assert_eq!(auto_res.actions.len(), 1);
 
         let _ = screen.handle_input(&key_down(KeyCode::Down));
-        assert_eq!(screen.focused_row(), Some(SettingsRowId::PreferFmp4Hls));
+        assert_eq!(
+            screen.focused_row(),
+            Some(SettingsRowId::PreferredAudioLanguage)
+        );
+        assert_eq!(
+            screen.handle_input(&key_down(KeyCode::Right)).actions.len(),
+            1
+        );
+        assert_eq!(
+            screen.settings().preferred_audio_language.as_deref(),
+            Some("jpn")
+        );
+        // Open scrollable 11-option language modal and scroll to the bottom option.
+        let _ = screen.handle_input(&key_down(KeyCode::Ok));
+        assert!(screen.is_modal_open());
+        for _ in 0..10 {
+            let _ = screen.handle_input(&key_down(KeyCode::Down));
+        }
+        let mut modal_canvas = DrawCommandList::new();
+        screen.render(&mut modal_canvas);
+        assert!(modal_canvas
+            .commands()
+            .iter()
+            .any(|cmd| matches!(cmd, DrawCommand::PushClip(_))));
+        let _ = screen.handle_input(&key_down(KeyCode::Ok));
+        assert_eq!(
+            screen.settings().preferred_audio_language.as_deref(),
+            Some("rus")
+        );
+
+        screen.focus_row(SettingsRowId::PreferFmp4Hls);
         assert_eq!(screen.handle_input(&key_down(KeyCode::Ok)).actions.len(), 1);
         assert!(!screen.settings().prefer_fmp4_hls);
 
-        let _ = screen.handle_input(&key_down(KeyCode::Down));
-        assert_eq!(screen.focused_row(), Some(SettingsRowId::BurnSubtitles));
+        screen.focus_row(SettingsRowId::AllowAv1);
+        assert_eq!(screen.handle_input(&key_down(KeyCode::Ok)).actions.len(), 1);
+        assert!(!screen.settings().allow_av1_direct_play);
+
+        screen.focus_row(SettingsRowId::AutoplayNextEpisode);
+        assert_eq!(screen.handle_input(&key_down(KeyCode::Ok)).actions.len(), 1);
+        assert!(!screen.settings().autoplay_next_episode);
+
+        screen.focus_row(SettingsRowId::IntroSkipAction);
+        assert_eq!(
+            screen.handle_input(&key_down(KeyCode::Right)).actions.len(),
+            1
+        );
+        assert_eq!(
+            screen.settings().segment_actions.intro,
+            SegmentSkipAction::AutoSkip
+        );
+
+        screen.focus_row(SettingsRowId::OutroSkipAction);
+        assert_eq!(
+            screen.handle_input(&key_down(KeyCode::Right)).actions.len(),
+            1
+        );
+        assert_eq!(
+            screen.settings().segment_actions.outro,
+            SegmentSkipAction::AutoSkip
+        );
+
+        screen.focus_row(SettingsRowId::PreferredSubtitleLanguage);
+        assert_eq!(
+            screen.handle_input(&key_down(KeyCode::Right)).actions.len(),
+            1
+        );
+        assert_eq!(
+            screen.settings().preferred_subtitle_language.as_deref(),
+            Some("jpn")
+        );
+
+        screen.focus_row(SettingsRowId::SubtitleMode);
+        assert_eq!(
+            screen.handle_input(&key_down(KeyCode::Right)).actions.len(),
+            1
+        );
+        assert_eq!(
+            screen.settings().subtitle_mode,
+            SubtitleSelectionMode::Smart
+        );
+
+        screen.focus_row(SettingsRowId::SubtitleSize);
+        assert_eq!(
+            screen.handle_input(&key_down(KeyCode::Right)).actions.len(),
+            1
+        );
+        assert!((screen.settings().subtitle_appearance.font_scale - 1.25).abs() < 1e-4);
+
+        screen.focus_row(SettingsRowId::SubtitleBackground);
+        assert_eq!(
+            screen.handle_input(&key_down(KeyCode::Right)).actions.len(),
+            1
+        );
+        assert!((screen.settings().subtitle_appearance.background_opacity - 0.25).abs() < 1e-4);
+
+        screen.focus_row(SettingsRowId::BurnSubtitles);
         assert_eq!(
             screen.handle_input(&key_down(KeyCode::Right)).actions.len(),
             1
         );
         assert_eq!(screen.burn_subtitles_mode(), BurnSubtitlesMode::Always);
 
-        let _ = screen.handle_input(&key_down(KeyCode::Down));
-        assert_eq!(screen.focused_row(), Some(SettingsRowId::ShowBackdrops));
+        screen.focus_row(SettingsRowId::ShowBackdrops);
         assert_eq!(screen.handle_input(&key_down(KeyCode::Ok)).actions.len(), 1);
         assert!(screen.settings().enable_backdrops);
 
-        for (expected_action, _) in [
-            (AppAction::SwitchUser, 0),
-            (AppAction::SwitchServer, 1),
-            (AppAction::SignOut, 2),
+        screen.focus_row(SettingsRowId::ClearImageCache);
+        assert_eq!(
+            screen.handle_input(&key_down(KeyCode::Ok)).actions,
+            vec![AppAction::ClearImageCache]
+        );
+
+        for (row, expected_action) in [
+            (SettingsRowId::SwitchUser, AppAction::SwitchUser),
+            (SettingsRowId::SwitchServer, AppAction::SwitchServer),
+            (SettingsRowId::SignOut, AppAction::SignOut),
         ] {
-            let _ = screen.handle_input(&key_down(KeyCode::Down));
+            screen.focus_row(row);
             assert_eq!(
                 screen.handle_input(&key_down(KeyCode::Ok)).actions,
                 vec![expected_action]
@@ -1392,18 +2286,29 @@ mod tests {
 
         let _ = screen.tick(0.05);
         assert!(screen.is_animating());
-        for _ in 0..30 {
+        for _ in 0..60 {
             let _ = screen.tick(0.05);
         }
         assert!(!screen.is_animating());
-        let mut canvas = DrawCommandList::new();
-        screen.render(&mut canvas);
-        for cat in SettingsCategory::ALL {
-            assert!(canvas
-                .commands()
-                .iter()
-                .any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == cat.title())));
+        // Scroll back to top and render top categories, then scroll to bottom and render Account.
+        screen.focus_row(SettingsRowId::MaxStreamingBitrate);
+        for _ in 0..30 {
+            let _ = screen.tick(0.05);
         }
+        let mut top_canvas = DrawCommandList::new();
+        screen.render(&mut top_canvas);
+        assert!(top_canvas.commands().iter().any(
+            |cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == SettingsCategory::Playback.title())
+        ));
+        screen.focus_row(SettingsRowId::SignOut);
+        for _ in 0..30 {
+            let _ = screen.tick(0.05);
+        }
+        let mut bot_canvas = DrawCommandList::new();
+        screen.render(&mut bot_canvas);
+        assert!(bot_canvas.commands().iter().any(
+            |cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == SettingsCategory::Account.title())
+        ));
         assert_eq!(
             screen.handle_input(&key_down(KeyCode::Back)).signal,
             Some(SettingsNavSignal::NavigateBack)

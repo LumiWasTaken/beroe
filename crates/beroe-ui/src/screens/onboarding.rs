@@ -1,15 +1,15 @@
 use beroe_backend::{InputEvent, KeyCode, PointerButton};
 use beroe_models::{
-    AppAction, CardAspect, CoreEvent, DiscoveredServer, ImageType, PublicUser, QuickConnectStage,
-    SavedAccountsState, ServerEndpoint,
+    AppAction, AuthSession, CardAspect, CoreEvent, DiscoveredServer, ImageType, PublicUser,
+    QuickConnectStage, SavedAccountsState, ServerEndpoint,
 };
 
 use super::header::paint_beroe_brand_mark;
 use super::keyboard::{
-    ease_out_cubic, paint_checkmark_glyph, paint_media_card, paint_tv_button, step_focus_progress,
-    FontWeight, KeyboardEvent, KeyboardPurpose, MediaCardSpec, OnScreenKeyboard, QuadStyle,
-    RequestedImageTracker, ScreenCanvas, TextAlign, TextStyle, TvColors, UiColor, UiRect,
-    LOGICAL_HEIGHT, LOGICAL_WIDTH,
+    ease_out_cubic, exp_smooth, paint_checkmark_glyph, paint_media_card, paint_tv_button,
+    step_focus_progress, FontWeight, KeyboardEvent, KeyboardPurpose, MediaCardSpec,
+    OnScreenKeyboard, QuadStyle, RequestedImageTracker, ScreenCanvas, TextAlign, TextStyle,
+    TvColors, UiColor, UiRect, LOGICAL_HEIGHT, LOGICAL_WIDTH,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,6 +78,7 @@ enum ActiveKeyboardTarget {
 #[derive(Clone, Debug)]
 pub struct OnboardingScreen {
     step: OnboardingStep,
+    saved_accounts: SavedAccountsState,
     saved_servers: Vec<ServerEndpoint>,
     discovered_servers: Vec<DiscoveredServer>,
     merged_servers: Vec<ServerCardEntry>,
@@ -88,8 +89,12 @@ pub struct OnboardingScreen {
     is_connecting: bool,
     is_authenticating: bool,
     status_error: Option<String>,
+    resuming_session_user: Option<(String, String)>,
 
     server_focus: ServerSelectFocus,
+    last_focused_card_idx: usize,
+    scroll_y: f32,
+    target_scroll_y: f32,
 
     add_focus: AddServerFocus,
     url_input: String,
@@ -133,6 +138,7 @@ impl OnboardingScreen {
 
         Self {
             step: OnboardingStep::ServerSelect,
+            saved_accounts: SavedAccountsState::default(),
             saved_servers: Vec::new(),
             discovered_servers: Vec::new(),
             merged_servers: Vec::new(),
@@ -142,7 +148,11 @@ impl OnboardingScreen {
             is_connecting: false,
             is_authenticating: false,
             status_error: None,
+            resuming_session_user: None,
             server_focus: ServerSelectFocus::AddServerBtn,
+            last_focused_card_idx: 0,
+            scroll_y: 0.0,
+            target_scroll_y: 0.0,
             add_focus: AddServerFocus::Keyboard,
             url_input: String::new(),
             url_keyboard: url_kb,
@@ -165,7 +175,11 @@ impl OnboardingScreen {
     }
 
     pub fn bootstrap_from_saved(&mut self, saved: &SavedAccountsState) -> Vec<AppAction> {
+        self.saved_accounts = saved.clone();
         self.saved_servers = saved.servers.clone();
+        self.last_focused_card_idx = 0;
+        self.scroll_y = 0.0;
+        self.target_scroll_y = 0.0;
         if self.active_server.is_none() {
             if let Some(sess) = saved.active_session() {
                 if !sess.server_url.trim().is_empty() {
@@ -211,6 +225,8 @@ impl OnboardingScreen {
         self.step = step;
         self.modal_keyboard = None;
         self.status_error = None;
+        self.scroll_y = 0.0;
+        self.target_scroll_y = 0.0;
         self.focus_anim = 0.35;
     }
 
@@ -249,13 +265,15 @@ impl OnboardingScreen {
         )
     }
 
-    pub const fn is_scrolling(&self) -> bool {
-        false
+    #[inline]
+    pub fn is_scrolling(&self) -> bool {
+        (self.scroll_y - self.target_scroll_y).abs() > 0.2
     }
 
     #[inline]
     pub fn is_animating(&self) -> bool {
-        (self.focus_anim - 1.0).abs() > 0.005
+        self.is_scrolling()
+            || (self.focus_anim - 1.0).abs() > 0.005
             || self.is_discovering
             || self.is_connecting
             || self.is_authenticating
@@ -306,12 +324,17 @@ impl OnboardingScreen {
         }
 
         self.merged_servers = list;
+        if self.last_focused_card_idx >= self.merged_servers.len() {
+            self.last_focused_card_idx = self.merged_servers.len().saturating_sub(1);
+        }
         match self.server_focus {
             ServerSelectFocus::Card(idx) => {
                 if self.merged_servers.is_empty() {
                     self.server_focus = ServerSelectFocus::AddServerBtn;
                 } else if idx >= self.merged_servers.len() {
-                    self.server_focus = ServerSelectFocus::Card(self.merged_servers.len() - 1);
+                    let clamped = self.merged_servers.len() - 1;
+                    self.server_focus = ServerSelectFocus::Card(clamped);
+                    self.last_focused_card_idx = clamped;
                 }
             }
             ServerSelectFocus::ForgetSavedBtn
@@ -320,6 +343,64 @@ impl OnboardingScreen {
                 self.server_focus = ServerSelectFocus::AddServerBtn;
             }
             _ => {}
+        }
+    }
+
+    fn saved_sessions_for_endpoint(&self, ep: &ServerEndpoint) -> Vec<AuthSession> {
+        let ep_id = ep.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let ep_url = ep.base_url.trim().trim_end_matches('/');
+        self.saved_accounts
+            .sessions
+            .iter()
+            .filter(|s| {
+                if s.access_token.trim().is_empty() {
+                    return false;
+                }
+                let id_match = ep_id.is_some_and(|id| !s.server_id.is_empty() && s.server_id == id);
+                let url_match = !ep_url.is_empty()
+                    && s.server_url
+                        .trim()
+                        .trim_end_matches('/')
+                        .eq_ignore_ascii_case(ep_url);
+                id_match || url_match
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn saved_session_for_user(&self, ep: &ServerEndpoint, user_id: &str) -> Option<AuthSession> {
+        if user_id.trim().is_empty() {
+            return None;
+        }
+        self.saved_sessions_for_endpoint(ep)
+            .into_iter()
+            .find(|s| s.user_id == user_id)
+    }
+
+    fn collect_public_user_image_requests(&mut self, actions: &mut Vec<AppAction>) {
+        let keys_and_users: Vec<(String, String, String)> = self
+            .public_users
+            .iter()
+            .filter_map(|u| {
+                let tag = u.primary_image_tag.as_ref().filter(|t| !t.is_empty())?;
+                Some((
+                    self.public_user_avatar_key(&u.id, tag),
+                    u.id.clone(),
+                    tag.clone(),
+                ))
+            })
+            .collect();
+        for (cache_key, item_id, tag) in keys_and_users {
+            if self.requested_images.mark_if_new(&cache_key) {
+                actions.push(AppAction::RequestImage {
+                    cache_key,
+                    item_id,
+                    image_type: ImageType::Primary,
+                    tag: Some(tag),
+                    max_width: 300,
+                    max_height: Some(300),
+                });
+            }
         }
     }
 
@@ -363,30 +444,25 @@ impl OnboardingScreen {
                     self.is_connecting = false;
                     self.public_users = users.clone();
                     self.status_error = None;
+                    self.scroll_y = 0.0;
+                    self.target_scroll_y = 0.0;
                     if self.public_users.is_empty() {
                         // Servers with hidden public users skip directly to manual login.
                         self.step = OnboardingStep::ManualLogin;
+                        if let Some(srv) = &self.active_server {
+                            if let Some(sess) =
+                                self.saved_sessions_for_endpoint(srv).into_iter().next()
+                            {
+                                if self.manual_username.is_empty() {
+                                    self.manual_username = sess.username;
+                                }
+                            }
+                        }
                         self.login_focus = ManualLoginFocus::UsernameField;
                     } else {
                         self.step = OnboardingStep::PublicUsers;
                         self.users_focus = PublicUsersFocus::Avatar(0);
-                        for u in &self.public_users {
-                            if let Some(tag) =
-                                u.primary_image_tag.as_ref().filter(|t| !t.is_empty())
-                            {
-                                let cache_key = Self::public_user_avatar_key(&u.id, tag);
-                                if self.requested_images.mark_if_new(&cache_key) {
-                                    actions.push(AppAction::RequestImage {
-                                        cache_key,
-                                        item_id: u.id.clone(),
-                                        image_type: ImageType::Primary,
-                                        tag: Some(tag.clone()),
-                                        max_width: 300,
-                                        max_height: Some(300),
-                                    });
-                                }
-                            }
-                        }
+                        self.collect_public_user_image_requests(&mut actions);
                     }
                     self.focus_anim = 0.35;
                 }
@@ -400,7 +476,17 @@ impl OnboardingScreen {
                     QuickConnectFocus::CancelBtn
                 };
             }
+            CoreEvent::AccountsUpdated { accounts } => {
+                self.saved_accounts = accounts.clone();
+                self.saved_servers = accounts.servers.clone();
+                self.rebuild_merged_servers();
+                self.sync_scroll();
+            }
             CoreEvent::Authenticated { session } => {
+                self.resuming_session_user = None;
+                if self.remember_me {
+                    self.saved_accounts.upsert_session(session.clone());
+                }
                 if self.active_server.is_none() && !session.server_url.trim().is_empty() {
                     let mut ep = ServerEndpoint::new(
                         session.server_name.clone(),
@@ -424,10 +510,25 @@ impl OnboardingScreen {
                 self.manual_password.clear();
                 self.status_error = None;
             }
+            CoreEvent::SignedOut => {
+                self.is_connecting = false;
+                self.is_authenticating = false;
+                if let Some((srv_ref, uid)) = self.resuming_session_user.take() {
+                    self.saved_accounts.remove_session(&srv_ref, &uid);
+                    if let Some(srv) = &self.active_server {
+                        actions.push(AppAction::LoadPublicUsers {
+                            server_url: srv.base_url.clone(),
+                        });
+                    }
+                }
+            }
             CoreEvent::Error { message, .. } => {
                 self.is_discovering = false;
                 self.is_connecting = false;
                 self.is_authenticating = false;
+                if let Some((srv_ref, uid)) = self.resuming_session_user.take() {
+                    self.saved_accounts.remove_session(&srv_ref, &uid);
+                }
                 self.status_error = Some(message.clone());
             }
             _ => {}
@@ -441,7 +542,11 @@ impl OnboardingScreen {
             return actions;
         }
         self.focus_anim = step_focus_progress(self.focus_anim, true, dt_sec);
+        self.scroll_y = exp_smooth(self.scroll_y, self.target_scroll_y, 16.0, dt_sec);
         self.pulse_sec = (self.pulse_sec + dt_sec) % 2.4;
+        if self.step == OnboardingStep::PublicUsers {
+            self.collect_public_user_image_requests(&mut actions);
+        }
         if self.digit_dedup_ttl_sec > 0.0 {
             self.digit_dedup_ttl_sec = (self.digit_dedup_ttl_sec - dt_sec).max(0.0);
             if self.digit_dedup_ttl_sec == 0.0 {
@@ -481,8 +586,83 @@ impl OnboardingScreen {
         actions
     }
 
-    fn public_user_avatar_key(user_id: &str, tag: &str) -> String {
-        format!("user:{user_id}:Primary:{tag}:w300")
+    fn public_user_avatar_key(&self, user_id: &str, tag: &str) -> String {
+        let raw_scope = self
+            .active_server
+            .as_ref()
+            .and_then(|srv| {
+                srv.id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| {
+                        let u = srv.base_url.trim().trim_end_matches('/');
+                        (!u.is_empty()).then_some(u)
+                    })
+            })
+            .unwrap_or("local");
+        let safe_scope: String = raw_scope
+            .chars()
+            .map(|c| if c == ':' { '_' } else { c })
+            .collect();
+        format!("user:{safe_scope}:{user_id}:Primary:{tag}:w300")
+    }
+
+    fn content_total_height(&self) -> f32 {
+        match self.step {
+            OnboardingStep::ServerSelect => self
+                .server_action_buttons()
+                .last()
+                .map_or(LOGICAL_HEIGHT, |(_, _, r)| r.bottom() + 64.0),
+            OnboardingStep::PublicUsers => self
+                .public_users_block_buttons()
+                .last()
+                .map_or(LOGICAL_HEIGHT, |(_, _, r)| r.bottom() + 64.0),
+            _ => LOGICAL_HEIGHT,
+        }
+    }
+
+    fn sync_scroll(&mut self) {
+        let total_h = self.content_total_height();
+        let max_scroll = (total_h - LOGICAL_HEIGHT).max(0.0);
+        if max_scroll <= 1.0 {
+            self.target_scroll_y = 0.0;
+            return;
+        }
+        let target_rect = match self.step {
+            OnboardingStep::ServerSelect => match self.server_focus {
+                ServerSelectFocus::Card(i) => self.server_card_rects().get(i).copied(),
+                other => self
+                    .server_action_buttons()
+                    .into_iter()
+                    .find(|(f, _, _)| *f == other)
+                    .map(|(_, _, r)| r),
+            },
+            OnboardingStep::PublicUsers => match self.users_focus {
+                PublicUsersFocus::Avatar(i) => self
+                    .public_user_avatar_rects()
+                    .get(i)
+                    .map(|r| UiRect::new(r.x, r.y, r.w, r.h + 56.0)),
+                other => self
+                    .public_users_block_buttons()
+                    .into_iter()
+                    .find(|(f, _, _)| *f == other)
+                    .map(|(_, _, r)| r),
+            },
+            _ => None,
+        };
+        let Some(rect) = target_rect else {
+            self.target_scroll_y = self.target_scroll_y.clamp(0.0, max_scroll);
+            return;
+        };
+        let (safe_top, safe_bottom) = (232.0, LOGICAL_HEIGHT - 72.0);
+        let mut next = self.target_scroll_y;
+        if rect.y - next < safe_top {
+            next = rect.y - safe_top;
+        } else if rect.bottom() - next > safe_bottom {
+            next = rect.bottom() - safe_bottom;
+        }
+        self.target_scroll_y = next.clamp(0.0, max_scroll);
     }
 
     fn server_card_rects(&self) -> Vec<UiRect> {
@@ -526,7 +706,7 @@ impl OnboardingScreen {
         let base_y = if rows == 0 {
             430.0
         } else {
-            (280.0 + (rows as f32) * 200.0 + 36.0).min(860.0)
+            280.0 + (rows as f32) * 200.0 + 36.0
         };
         let mut defs: Vec<(ServerSelectFocus, &'static str, f32)> = vec![
             (ServerSelectFocus::AddServerBtn, "Add Server", 250.0),
@@ -587,7 +767,7 @@ impl OnboardingScreen {
         let top_y = if rows == 0 {
             340.0
         } else {
-            (240.0 + (rows as f32) * 284.0 + 36.0).min(760.0)
+            240.0 + (rows as f32) * 284.0 + 36.0
         };
         let btn_w = 460.0;
         let btn_h = 56.0;
@@ -698,20 +878,77 @@ impl OnboardingScreen {
         }
     }
 
+    fn remove_saved_endpoint(&mut self, endpoint: ServerEndpoint) -> Vec<AppAction> {
+        let ep_id = endpoint.id.as_deref().filter(|id| !id.is_empty());
+        let ep_url = endpoint.base_url.as_str();
+        let persisted_key = self
+            .saved_servers
+            .iter()
+            .find(|s| {
+                let s_id = s.id.as_deref().filter(|id| !id.is_empty());
+                (ep_id.is_some() && s_id == ep_id) || s.base_url.eq_ignore_ascii_case(ep_url)
+            })
+            .map(|s| {
+                s.id.clone()
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| s.base_url.clone())
+            });
+        let predicate = |s: &ServerEndpoint| -> bool {
+            let s_id = s.id.as_deref().filter(|id| !id.is_empty());
+            let id_match = ep_id.is_some() && s_id == ep_id;
+            let url_match = s.base_url.eq_ignore_ascii_case(ep_url);
+            !id_match && !url_match
+        };
+        self.saved_servers.retain(predicate);
+        self.saved_accounts.servers.retain(predicate);
+        self.saved_accounts.sessions.retain(|sess| {
+            let id_match =
+                ep_id.is_some_and(|id| !sess.server_id.is_empty() && sess.server_id == id);
+            let url_match = sess.server_url.eq_ignore_ascii_case(ep_url);
+            !id_match && !url_match
+        });
+        let remove_id = persisted_key.unwrap_or_else(|| {
+            endpoint
+                .id
+                .filter(|id| !id.is_empty())
+                .unwrap_or(endpoint.base_url)
+        });
+        self.rebuild_merged_servers();
+        self.sync_scroll();
+        vec![AppAction::RemoveServer {
+            server_id: remove_id,
+        }]
+    }
+
     fn activate_server_select(&mut self, target: ServerSelectFocus) -> Vec<AppAction> {
         let mut actions = Vec::new();
         match target {
             ServerSelectFocus::Card(idx) => {
                 if let Some(entry) = self.merged_servers.get(idx).cloned() {
+                    self.last_focused_card_idx = idx;
                     self.status_error = None;
-                    self.is_connecting = true;
                     self.active_server = Some(entry.endpoint.clone());
-                    actions.push(AppAction::SelectServer {
-                        server: entry.endpoint.clone(),
-                    });
-                    actions.push(AppAction::LoadPublicUsers {
-                        server_url: entry.endpoint.base_url,
-                    });
+                    let saved_sessions = self.saved_sessions_for_endpoint(&entry.endpoint);
+                    if let [sess] = saved_sessions.as_slice() {
+                        let sess = sess.clone();
+                        let srv_ref = entry
+                            .endpoint
+                            .id
+                            .clone()
+                            .filter(|id| !id.is_empty())
+                            .unwrap_or_else(|| entry.endpoint.base_url.clone());
+                        self.is_authenticating = true;
+                        self.resuming_session_user = Some((srv_ref, sess.user_id.clone()));
+                        actions.push(AppAction::ResumeSession { session: sess });
+                    } else {
+                        self.is_connecting = true;
+                        actions.push(AppAction::SelectServer {
+                            server: entry.endpoint.clone(),
+                        });
+                        actions.push(AppAction::LoadPublicUsers {
+                            server_url: entry.endpoint.base_url,
+                        });
+                    }
                 }
             }
             ServerSelectFocus::AddServerBtn => {
@@ -731,15 +968,24 @@ impl OnboardingScreen {
                 actions.push(AppAction::DiscoverServers);
             }
             ServerSelectFocus::ForgetSavedBtn => {
-                if let Some(saved) = self.saved_servers.pop() {
-                    let remove_id = saved
-                        .id
-                        .filter(|id| !id.is_empty())
-                        .unwrap_or(saved.base_url);
-                    self.rebuild_merged_servers();
-                    actions.push(AppAction::RemoveServer {
-                        server_id: remove_id,
-                    });
+                let target_ep = self
+                    .merged_servers
+                    .get(self.last_focused_card_idx)
+                    .filter(|e| e.is_saved)
+                    .map(|e| e.endpoint.clone())
+                    .or_else(|| {
+                        let active = self.active_server.as_ref()?;
+                        self.saved_servers
+                            .iter()
+                            .find(|s| {
+                                (s.id.is_some() && s.id == active.id)
+                                    || s.base_url.eq_ignore_ascii_case(&active.base_url)
+                            })
+                            .cloned()
+                    })
+                    .or_else(|| self.saved_servers.last().cloned());
+                if let Some(saved) = target_ep {
+                    return self.remove_saved_endpoint(saved);
                 }
             }
         }
@@ -756,13 +1002,16 @@ impl OnboardingScreen {
                     match self.server_focus {
                         ServerSelectFocus::Card(i) if i > 0 => {
                             self.server_focus = ServerSelectFocus::Card(i - 1);
+                            self.last_focused_card_idx = i - 1;
                             self.focus_anim = 0.25;
+                            self.sync_scroll();
                         }
                         other => {
                             if let Some(pos) = btns.iter().position(|b| b.0 == other) {
                                 if pos > 0 {
                                     self.server_focus = btns[pos - 1].0;
                                     self.focus_anim = 0.25;
+                                    self.sync_scroll();
                                 }
                             }
                         }
@@ -773,13 +1022,16 @@ impl OnboardingScreen {
                     match self.server_focus {
                         ServerSelectFocus::Card(i) if i + 1 < cards.len() => {
                             self.server_focus = ServerSelectFocus::Card(i + 1);
+                            self.last_focused_card_idx = i + 1;
                             self.focus_anim = 0.25;
+                            self.sync_scroll();
                         }
                         other => {
                             if let Some(pos) = btns.iter().position(|b| b.0 == other) {
                                 if pos + 1 < btns.len() {
                                     self.server_focus = btns[pos + 1].0;
                                     self.focus_anim = 0.25;
+                                    self.sync_scroll();
                                 }
                             }
                         }
@@ -790,10 +1042,12 @@ impl OnboardingScreen {
                     if let ServerSelectFocus::Card(i) = self.server_focus {
                         if i + 3 < cards.len() {
                             self.server_focus = ServerSelectFocus::Card(i + 3);
+                            self.last_focused_card_idx = i + 3;
                         } else if let Some(first_btn) = btns.first() {
                             self.server_focus = first_btn.0;
                         }
                         self.focus_anim = 0.25;
+                        self.sync_scroll();
                     }
                     Vec::new()
                 }
@@ -801,11 +1055,16 @@ impl OnboardingScreen {
                     match self.server_focus {
                         ServerSelectFocus::Card(i) if i >= 3 => {
                             self.server_focus = ServerSelectFocus::Card(i - 3);
+                            self.last_focused_card_idx = i - 3;
                             self.focus_anim = 0.25;
+                            self.sync_scroll();
                         }
                         other if btns.iter().any(|b| b.0 == other) && !cards.is_empty() => {
-                            self.server_focus = ServerSelectFocus::Card(cards.len() - 1);
+                            let target_idx = cards.len() - 1;
+                            self.server_focus = ServerSelectFocus::Card(target_idx);
+                            self.last_focused_card_idx = target_idx;
                             self.focus_anim = 0.25;
+                            self.sync_scroll();
                         }
                         _ => {}
                     }
@@ -815,24 +1074,7 @@ impl OnboardingScreen {
                     if let ServerSelectFocus::Card(idx) = self.server_focus {
                         if let Some(entry) = self.merged_servers.get(idx).cloned() {
                             if entry.is_saved {
-                                let ep_id =
-                                    entry.endpoint.id.as_deref().filter(|id| !id.is_empty());
-                                let ep_url = entry.endpoint.base_url.as_str();
-                                self.saved_servers.retain(|s| {
-                                    let s_id = s.id.as_deref().filter(|id| !id.is_empty());
-                                    let id_match = ep_id.is_some() && s_id == ep_id;
-                                    let url_match = s.base_url.eq_ignore_ascii_case(ep_url);
-                                    !id_match && !url_match
-                                });
-                                let remove_id = entry
-                                    .endpoint
-                                    .id
-                                    .filter(|id| !id.is_empty())
-                                    .unwrap_or(entry.endpoint.base_url);
-                                self.rebuild_merged_servers();
-                                return vec![AppAction::RemoveServer {
-                                    server_id: remove_id,
-                                }];
+                                return self.remove_saved_endpoint(entry.endpoint);
                             }
                         }
                     }
@@ -842,18 +1084,31 @@ impl OnboardingScreen {
                 KeyCode::Back => vec![AppAction::ExitApp],
                 _ => Vec::new(),
             },
+            InputEvent::PointerWheel { delta_y, .. } => {
+                if delta_y.abs() > 0.01 {
+                    let max_scroll = (self.content_total_height() - LOGICAL_HEIGHT).max(0.0);
+                    self.target_scroll_y =
+                        (self.target_scroll_y - delta_y * 120.0).clamp(0.0, max_scroll);
+                }
+                Vec::new()
+            }
             InputEvent::PointerMove { x, y, .. } => {
+                if *y < 216.0 {
+                    return Vec::new();
+                }
+                let cy = *y + self.scroll_y;
                 for (i, r) in cards.iter().enumerate() {
-                    if r.contains(*x, *y) {
+                    if r.contains(*x, cy) {
                         if self.server_focus != ServerSelectFocus::Card(i) {
                             self.server_focus = ServerSelectFocus::Card(i);
+                            self.last_focused_card_idx = i;
                             self.focus_anim = 0.35;
                         }
                         return Vec::new();
                     }
                 }
                 for (f, _, r) in &btns {
-                    if r.contains(*x, *y) {
+                    if r.contains(*x, cy) {
                         if self.server_focus != *f {
                             self.server_focus = *f;
                             self.focus_anim = 0.35;
@@ -868,15 +1123,20 @@ impl OnboardingScreen {
                 y,
                 button: PointerButton::Primary,
             } => {
+                if *y < 216.0 {
+                    return Vec::new();
+                }
+                let cy = *y + self.scroll_y;
                 for (i, r) in cards.iter().enumerate() {
-                    if r.contains(*x, *y) {
+                    if r.contains(*x, cy) {
                         self.server_focus = ServerSelectFocus::Card(i);
+                        self.last_focused_card_idx = i;
                         self.focus_anim = 1.0;
                         return self.activate_server_select(ServerSelectFocus::Card(i));
                     }
                 }
                 for (f, _, r) in &btns {
-                    if r.contains(*x, *y) {
+                    if r.contains(*x, cy) {
                         self.server_focus = *f;
                         self.focus_anim = 1.0;
                         return self.activate_server_select(*f);
@@ -1067,6 +1327,18 @@ impl OnboardingScreen {
                     return Vec::new();
                 };
                 self.status_error = None;
+                if let Some(saved_sess) = self.saved_session_for_user(&server, &user.id) {
+                    let srv_ref = server
+                        .id
+                        .clone()
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or_else(|| server.base_url.clone());
+                    self.is_authenticating = true;
+                    self.resuming_session_user = Some((srv_ref, user.id));
+                    return vec![AppAction::ResumeSession {
+                        session: saved_sess,
+                    }];
+                }
                 if user.has_password || user.has_configured_password {
                     self.manual_username = user.name;
                     self.manual_password.clear();
@@ -1123,8 +1395,7 @@ impl OnboardingScreen {
         match event {
             InputEvent::KeyDown { key, .. } => match key {
                 KeyCode::Back => {
-                    self.step = OnboardingStep::ServerSelect;
-                    self.status_error = None;
+                    self.set_step(OnboardingStep::ServerSelect);
                     Vec::new()
                 }
                 KeyCode::Left => {
@@ -1132,6 +1403,7 @@ impl OnboardingScreen {
                         if i > 0 {
                             self.users_focus = PublicUsersFocus::Avatar(i - 1);
                             self.focus_anim = 0.25;
+                            self.sync_scroll();
                         }
                     }
                     Vec::new()
@@ -1141,6 +1413,7 @@ impl OnboardingScreen {
                         if i + 1 < avatars.len() {
                             self.users_focus = PublicUsersFocus::Avatar(i + 1);
                             self.focus_anim = 0.25;
+                            self.sync_scroll();
                         }
                     }
                     Vec::new()
@@ -1154,14 +1427,17 @@ impl OnboardingScreen {
                                 PublicUsersFocus::ManualLoginBtn
                             };
                             self.focus_anim = 0.25;
+                            self.sync_scroll();
                         }
                         PublicUsersFocus::ManualLoginBtn => {
                             self.users_focus = PublicUsersFocus::QuickConnectBtn;
                             self.focus_anim = 0.25;
+                            self.sync_scroll();
                         }
                         PublicUsersFocus::QuickConnectBtn => {
                             self.users_focus = PublicUsersFocus::ChangeServerBtn;
                             self.focus_anim = 0.25;
+                            self.sync_scroll();
                         }
                         PublicUsersFocus::ChangeServerBtn => {}
                     }
@@ -1172,18 +1448,22 @@ impl OnboardingScreen {
                         PublicUsersFocus::Avatar(i) if i >= 5 => {
                             self.users_focus = PublicUsersFocus::Avatar(i - 5);
                             self.focus_anim = 0.25;
+                            self.sync_scroll();
                         }
                         PublicUsersFocus::ManualLoginBtn if !avatars.is_empty() => {
                             self.users_focus = PublicUsersFocus::Avatar(avatars.len() - 1);
                             self.focus_anim = 0.25;
+                            self.sync_scroll();
                         }
                         PublicUsersFocus::QuickConnectBtn => {
                             self.users_focus = PublicUsersFocus::ManualLoginBtn;
                             self.focus_anim = 0.25;
+                            self.sync_scroll();
                         }
                         PublicUsersFocus::ChangeServerBtn => {
                             self.users_focus = PublicUsersFocus::QuickConnectBtn;
                             self.focus_anim = 0.25;
+                            self.sync_scroll();
                         }
                         _ => {}
                     }
@@ -1192,9 +1472,21 @@ impl OnboardingScreen {
                 KeyCode::Ok => self.activate_public_users_target(self.users_focus),
                 _ => Vec::new(),
             },
+            InputEvent::PointerWheel { delta_y, .. } => {
+                if delta_y.abs() > 0.01 {
+                    let max_scroll = (self.content_total_height() - LOGICAL_HEIGHT).max(0.0);
+                    self.target_scroll_y =
+                        (self.target_scroll_y - delta_y * 120.0).clamp(0.0, max_scroll);
+                }
+                Vec::new()
+            }
             InputEvent::PointerMove { x, y, .. } => {
+                if *y < 216.0 {
+                    return Vec::new();
+                }
+                let cy = *y + self.scroll_y;
                 for (i, r) in avatars.iter().enumerate() {
-                    if r.expand(8.0, 22.0).contains(*x, *y) {
+                    if r.expand(8.0, 22.0).contains(*x, cy) {
                         if self.users_focus != PublicUsersFocus::Avatar(i) {
                             self.users_focus = PublicUsersFocus::Avatar(i);
                             self.focus_anim = 0.35;
@@ -1203,7 +1495,7 @@ impl OnboardingScreen {
                     }
                 }
                 for (f, _, r) in &btns {
-                    if r.contains(*x, *y) {
+                    if r.contains(*x, cy) {
                         if self.users_focus != *f {
                             self.users_focus = *f;
                             self.focus_anim = 0.35;
@@ -1218,15 +1510,19 @@ impl OnboardingScreen {
                 y,
                 button: PointerButton::Primary,
             } => {
+                if *y < 216.0 {
+                    return Vec::new();
+                }
+                let cy = *y + self.scroll_y;
                 for (i, r) in avatars.iter().enumerate() {
-                    if r.expand(8.0, 22.0).contains(*x, *y) {
+                    if r.expand(8.0, 22.0).contains(*x, cy) {
                         self.users_focus = PublicUsersFocus::Avatar(i);
                         self.focus_anim = 1.0;
                         return self.activate_public_users_target(PublicUsersFocus::Avatar(i));
                     }
                 }
                 for (f, _, r) in &btns {
-                    if r.contains(*x, *y) {
+                    if r.contains(*x, cy) {
                         self.users_focus = *f;
                         self.focus_anim = 1.0;
                         return self.activate_public_users_target(*f);
@@ -1645,10 +1941,16 @@ impl OnboardingScreen {
             TextStyle::new(34.0, TvColors::TEXT_PRIMARY, FontWeight::Bold)
                 .with_align(TextAlign::Center),
         );
-        let subtitle = if self.is_connecting {
+        let focused_saved_card = matches!(
+            self.server_focus,
+            ServerSelectFocus::Card(i) if self.merged_servers.get(i).is_some_and(|s| s.is_saved)
+        );
+        let subtitle = if self.is_connecting || self.is_authenticating {
             "Connecting to Jellyfin server..."
         } else if self.is_discovering && self.merged_servers.is_empty() {
             "Scanning local network for Jellyfin servers (UDP 7359)..."
+        } else if focused_saved_card {
+            "Press OK to connect, or press Menu to remove this saved server"
         } else {
             "Choose a discovered server below or add a server URL manually"
         };
@@ -1661,9 +1963,18 @@ impl OnboardingScreen {
 
         let cards = self.server_card_rects();
         let eased = ease_out_cubic(self.focus_anim);
+        let need_clip = self.scroll_y > 0.5 || self.content_total_height() > LOGICAL_HEIGHT;
+        if need_clip {
+            canvas.push_clip(UiRect::new(
+                0.0,
+                222.0,
+                LOGICAL_WIDTH,
+                LOGICAL_HEIGHT - 222.0,
+            ));
+        }
 
         if cards.is_empty() {
-            let empty_box = UiRect::new(560.0, 274.0, 800.0, 122.0);
+            let empty_box = UiRect::new(560.0, 274.0 - self.scroll_y, 800.0, 122.0);
             canvas.draw_quad(
                 empty_box,
                 QuadStyle::solid(TvColors::BG_SURFACE, 8.0).with_border(1.0, TvColors::DIVIDER),
@@ -1682,7 +1993,16 @@ impl OnboardingScreen {
             );
         }
 
-        for (idx, (entry, rect)) in self.merged_servers.iter().zip(cards.iter()).enumerate() {
+        for (idx, (entry, raw_rect)) in self.merged_servers.iter().zip(cards.iter()).enumerate() {
+            let rect = UiRect::new(
+                raw_rect.x,
+                raw_rect.y - self.scroll_y,
+                raw_rect.w,
+                raw_rect.h,
+            );
+            if rect.bottom() < 200.0 || rect.y > LOGICAL_HEIGHT + 40.0 {
+                continue;
+            }
             let focused = self.server_focus == ServerSelectFocus::Card(idx);
             let f_prog = if focused { eased } else { 0.0 };
             let draw_rect = rect.scaled_from_center(1.0 + 0.05 * f_prog);
@@ -1762,7 +2082,16 @@ impl OnboardingScreen {
             }
         }
 
-        for (focus, label, rect) in self.server_action_buttons() {
+        for (focus, label, raw_rect) in self.server_action_buttons() {
+            let rect = UiRect::new(
+                raw_rect.x,
+                raw_rect.y - self.scroll_y,
+                raw_rect.w,
+                raw_rect.h,
+            );
+            if rect.bottom() < 200.0 || rect.y > LOGICAL_HEIGHT + 40.0 {
+                continue;
+            }
             let f_prog = if self.server_focus == focus {
                 self.focus_anim
             } else {
@@ -1776,6 +2105,10 @@ impl OnboardingScreen {
                 focus == ServerSelectFocus::AddServerBtn,
                 6.0,
             );
+        }
+
+        if need_clip {
+            canvas.pop_clip();
         }
     }
 
@@ -1883,14 +2216,39 @@ impl OnboardingScreen {
         }
 
         let avatars = self.public_user_avatar_rects();
-        for (idx, (user, rect)) in self.public_users.iter().zip(avatars.iter()).enumerate() {
+        let need_clip = self.scroll_y > 0.5 || self.content_total_height() > LOGICAL_HEIGHT;
+        if need_clip {
+            canvas.push_clip(UiRect::new(
+                0.0,
+                212.0,
+                LOGICAL_WIDTH,
+                LOGICAL_HEIGHT - 212.0,
+            ));
+        }
+
+        for (idx, (user, raw_rect)) in self.public_users.iter().zip(avatars.iter()).enumerate() {
+            let rect = UiRect::new(
+                raw_rect.x,
+                raw_rect.y - self.scroll_y,
+                raw_rect.w,
+                raw_rect.h,
+            );
+            if rect.bottom() + 64.0 < 200.0 || rect.y > LOGICAL_HEIGHT + 40.0 {
+                continue;
+            }
             let focused = self.users_focus == PublicUsersFocus::Avatar(idx);
             let cache_key = user
                 .primary_image_tag
                 .as_deref()
                 .filter(|t| !t.is_empty())
-                .map(|t| Self::public_user_avatar_key(&user.id, t));
-            let secondary = if user.has_password || user.has_configured_password {
+                .map(|t| self.public_user_avatar_key(&user.id, t));
+            let has_saved_token = self
+                .active_server
+                .as_ref()
+                .is_some_and(|srv| self.saved_session_for_user(srv, &user.id).is_some());
+            let secondary = if has_saved_token {
+                Some("Saved session")
+            } else if user.has_password || user.has_configured_password {
                 Some("Password protected")
             } else {
                 None
@@ -1899,7 +2257,7 @@ impl OnboardingScreen {
             paint_media_card(
                 canvas,
                 &MediaCardSpec {
-                    image_rect: *rect,
+                    image_rect: rect,
                     aspect: CardAspect::Square1x1,
                     image_cache_key: cache_key.as_deref(),
                     fallback_seed: &user.id,
@@ -1914,13 +2272,26 @@ impl OnboardingScreen {
             );
         }
 
-        for (focus, label, rect) in self.public_users_block_buttons() {
+        for (focus, label, raw_rect) in self.public_users_block_buttons() {
+            let rect = UiRect::new(
+                raw_rect.x,
+                raw_rect.y - self.scroll_y,
+                raw_rect.w,
+                raw_rect.h,
+            );
+            if rect.bottom() < 200.0 || rect.y > LOGICAL_HEIGHT + 40.0 {
+                continue;
+            }
             let f_prog = if self.users_focus == focus {
                 self.focus_anim
             } else {
                 0.0
             };
             paint_tv_button(canvas, rect, label, f_prog, false, 6.0);
+        }
+
+        if need_clip {
+            canvas.pop_clip();
         }
     }
 
@@ -2364,7 +2735,7 @@ mod tests {
         assert_eq!(
             menu_remove,
             vec![AppAction::RemoveServer {
-                server_id: "srv-lan-1".to_string(),
+                server_id: "http://192.168.1.50:8096".to_string(),
             }]
         );
         assert!(!screen.server_cards()[0].is_saved);
@@ -2418,5 +2789,59 @@ mod tests {
                 remember_me: true,
             }]
         );
+    }
+
+    #[test]
+    fn onboarding_resumes_saved_tokens_scopes_avatar_keys_and_re_requests_evicted_avatars() {
+        let mut screen = OnboardingScreen::new();
+        let mut ep_a = ServerEndpoint::new("Server A", "https://a.example.org");
+        ep_a.id = Some("srv-a".to_string());
+        let mut ep_b = ServerEndpoint::new("Server B", "https://b.example.org");
+        ep_b.id = Some("srv-b".to_string());
+        let sess_b = AuthSession {
+            server_id: "srv-b".to_string(),
+            server_url: "https://b.example.org".to_string(),
+            server_name: "Server B".to_string(),
+            user_id: "u-bob".to_string(),
+            username: "Bob".to_string(),
+            access_token: "tok-b".to_string(),
+            device_id: "dev-1".to_string(),
+            primary_image_tag: Some("tag-bob".to_string()),
+            last_used_unix_ms: None,
+        };
+        let _ = screen.bootstrap_from_saved(&SavedAccountsState {
+            servers: vec![ep_a.clone(), ep_b.clone()],
+            sessions: vec![sess_b.clone()],
+            ..Default::default()
+        });
+
+        // Move to card 1 (Server B) -> single saved session resumes directly.
+        let _ = screen.handle_input(&key_down(KeyCode::Right));
+        assert_eq!(
+            screen.handle_input(&key_down(KeyCode::Ok)),
+            vec![AppAction::ResumeSession { session: sess_b }]
+        );
+
+        // Public users avatar keys are server-scoped and re-requested on tick after eviction.
+        let reqs = screen.apply_event(&CoreEvent::PublicUsersLoaded {
+            server_url: "https://b.example.org".to_string(),
+            users: vec![PublicUser {
+                id: "u-bob".to_string(),
+                name: "Bob".to_string(),
+                has_password: true,
+                primary_image_tag: Some("tag-bob".to_string()),
+                ..Default::default()
+            }],
+        });
+        assert_eq!(reqs.len(), 1);
+        assert!(matches!(
+            &reqs[0],
+            AppAction::RequestImage { cache_key, .. }
+                if cache_key == "user:srv-b:u-bob:Primary:tag-bob:w300"
+        ));
+        assert!(screen.tick(0.05).is_empty());
+        screen.sync_resident_images(|_| false);
+        let re_req = screen.tick(0.05);
+        assert_eq!(re_req, reqs);
     }
 }

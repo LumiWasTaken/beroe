@@ -1,6 +1,7 @@
 use beroe_models::{
     CollectionType, HomeFeed, ImageType, ItemDetailBundle, ItemFilter, LatestLibraryRow,
-    LibraryQuery, LibraryView, MediaItem, MediaItemKind, PaginatedItems, SearchResults,
+    LibraryFilters, LibraryQuery, LibraryView, MediaItem, MediaItemKind, PaginatedItems,
+    SearchResults,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -11,6 +12,7 @@ pub const DEFAULT_RESUME_LIMIT: u32 = 20;
 pub const DEFAULT_NEXT_UP_LIMIT: u32 = 24;
 pub const DEFAULT_LATEST_LIMIT: u32 = 16;
 pub const DEFAULT_SIMILAR_LIMIT: u32 = 16;
+pub const DEFAULT_PERSON_ITEMS_LIMIT: u32 = 40;
 pub const DEFAULT_SEARCH_CATEGORY_LIMIT: u32 = 20;
 pub const DEFAULT_IMAGE_QUALITY: u8 = 85;
 pub const DEFAULT_BACKDROP_QUALITY: u8 = 75;
@@ -18,10 +20,12 @@ pub const DEFAULT_CARD_MAX_WIDTH: u32 = 360;
 pub const DEFAULT_BACKDROP_MAX_WIDTH: u32 = 1280;
 
 const RESUME_FIELDS: &str = "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,BasicSyncInfo,MediaSources,Overview,Chapters";
-const NEXT_UP_FIELDS: &str = "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,MediaSources,Overview";
+const NEXT_UP_FIELDS: &str = "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,MediaSources,Overview,Chapters";
 const LATEST_FIELDS: &str = "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,Overview,ChildCount,RecursiveItemCount";
 const LIBRARY_FIELDS: &str =
-    "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,SortName,Overview,Genres,CommunityRating,OfficialRating,ChildCount,RecursiveItemCount";
+    "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,SortName,Overview,Genres,Tags,CommunityRating,OfficialRating,ChildCount,RecursiveItemCount";
+pub const DETAIL_FIELDS: &str =
+    "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,Tags,Genres,Studios,People,Chapters,Taglines,OriginalTitle,Status,PremiereDate,EndDate,OfficialRating,CommunityRating,CriticRating,ProductionLocations,MediaSources,MediaStreams,AirDays,AirTime,LocalTrailerCount,SpecialFeatureCount,Overview,ChildCount,RecursiveItemCount";
 const SEASON_FIELDS: &str = "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,Overview,ChildCount,RecursiveItemCount";
 const EPISODE_FIELDS: &str = "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,Overview,MediaSources,Chapters";
 const SIMILAR_FIELDS: &str =
@@ -87,6 +91,15 @@ impl ImageUrlParams {
             tag: clean_opt_str(tag),
             max_width: Some(DEFAULT_BACKDROP_MAX_WIDTH),
             quality: DEFAULT_BACKDROP_QUALITY,
+            ..Self::default()
+        }
+    }
+
+    pub fn chapter_preset(chapter_index: u32, tag: Option<&str>) -> Self {
+        Self {
+            tag: clean_opt_str(tag),
+            max_width: Some(480),
+            image_index: Some(chapter_index),
             ..Self::default()
         }
     }
@@ -278,7 +291,12 @@ impl CatalogApi {
         if let Some(kinds_csv) = query.include_item_types_csv() {
             owned.push(("IncludeItemTypes", kinds_csv));
         }
-        owned.push(("SortBy", query.sort_by.as_jellyfin_str().to_string()));
+        let sort_by = if query.folder_first && query.sort_by != beroe_models::SortField::Random {
+            format!("IsFolder,{}", query.sort_by.as_jellyfin_str())
+        } else {
+            query.sort_by.as_jellyfin_str().to_string()
+        };
+        owned.push(("SortBy", sort_by));
         owned.push(("SortOrder", query.sort_order.as_jellyfin_str().to_string()));
         if !query.filters.is_empty() {
             let flt: Vec<&str> = query
@@ -296,6 +314,15 @@ impl CatalogApi {
             .collect();
         if !genres.is_empty() {
             owned.push(("Genres", genres.join("|")));
+        }
+        let tags: Vec<&str> = query
+            .tags
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !tags.is_empty() {
+            owned.push(("Tags", tags.join("|")));
         }
         if !query.years.is_empty() {
             let years: Vec<String> = query.years.iter().map(u16::to_string).collect();
@@ -337,19 +364,112 @@ impl CatalogApi {
         })
     }
 
+    pub fn get_library_filters(
+        &self,
+        user_id: &str,
+        parent_id: Option<&str>,
+        include_item_types: &[MediaItemKind],
+    ) -> HttpResult<LibraryFilters> {
+        let uid = require_raw_param("user_id", user_id)?;
+        let mut owned = vec![
+            ("UserId", uid.to_string()),
+            ("Recursive", "true".to_string()),
+        ];
+        if let Some(pid) = clean_opt_str(parent_id) {
+            owned.push(("ParentId", pid));
+        }
+        let kinds: Vec<&str> = include_item_types
+            .iter()
+            .filter_map(MediaItemKind::as_jellyfin_str)
+            .collect();
+        if !kinds.is_empty() {
+            owned.push(("IncludeItemTypes", kinds.join(",")));
+        }
+        let refs = as_query_refs(&owned);
+        let mut val: Value = self.client.get_json_query("/Items/Filters2", &refs)?;
+        prune_null_and_negative(&mut val);
+        let url = self
+            .client
+            .endpoint_url_with_query("/Items/Filters2", &refs)?;
+        serde_json::from_value(val).map_err(|err| HttpError::Json {
+            url,
+            message: err.to_string(),
+        })
+    }
+
+    pub fn get_genres(
+        &self,
+        user_id: &str,
+        parent_id: Option<&str>,
+        include_item_types: &[MediaItemKind],
+    ) -> HttpResult<Vec<String>> {
+        let uid = require_raw_param("user_id", user_id)?;
+        let mut owned = vec![
+            ("UserId", uid.to_string()),
+            ("Recursive", "true".to_string()),
+            ("SortBy", "SortName".to_string()),
+            ("SortOrder", "Ascending".to_string()),
+        ];
+        if let Some(pid) = clean_opt_str(parent_id) {
+            owned.push(("ParentId", pid));
+        }
+        let kinds: Vec<&str> = include_item_types
+            .iter()
+            .filter_map(MediaItemKind::as_jellyfin_str)
+            .collect();
+        if !kinds.is_empty() {
+            owned.push(("IncludeItemTypes", kinds.join(",")));
+        }
+        let items: Vec<MediaItem> = self.fetch_item_list("/Genres", &as_query_refs(&owned))?;
+        Ok(items
+            .into_iter()
+            .map(|item| item.name)
+            .filter(|name| !name.trim().is_empty())
+            .collect())
+    }
+
     pub fn get_item_detail(&self, user_id: &str, item_id: &str) -> HttpResult<MediaItem> {
         let path = format!(
             "/Users/{}/Items/{}",
             encode_path_segment(user_id)?,
             encode_path_segment(item_id)?,
         );
-        let mut val: Value = self.client.get_json(&path)?;
+        let query = [("Fields", DETAIL_FIELDS)];
+        let mut val: Value = self.client.get_json_query(&path, &query)?;
         normalize_item_value(&mut val);
-        let url = self.client.endpoint_url(&path)?;
+        let url = self.client.endpoint_url_with_query(&path, &query)?;
         serde_json::from_value(val).map_err(|err| HttpError::Json {
             url,
             message: err.to_string(),
         })
+    }
+
+    pub fn get_special_features(&self, user_id: &str, item_id: &str) -> HttpResult<Vec<MediaItem>> {
+        let path = format!(
+            "/Users/{}/Items/{}/SpecialFeatures",
+            encode_path_segment(user_id)?,
+            encode_path_segment(item_id)?,
+        );
+        let query = [
+            ("Fields", EPISODE_FIELDS),
+            ("EnableImageTypes", IMAGE_TYPES_ALL),
+            ("ImageTypeLimit", "1"),
+        ];
+        self.fetch_item_list(&path, &query)
+    }
+
+    pub fn get_local_trailers(&self, user_id: &str, item_id: &str) -> HttpResult<Vec<MediaItem>> {
+        let path = format!(
+            "/Users/{}/Items/{}/LocalTrailers",
+            encode_path_segment(user_id)?,
+            encode_path_segment(item_id)?,
+        );
+        let query = [
+            ("Fields", EPISODE_FIELDS),
+            ("EnableImageTypes", IMAGE_TYPES_ALL),
+            ("ImageTypeLimit", "1"),
+        ];
+        self.fetch_item_list(&path, &query)
     }
 
     pub fn get_item_detail_bundle(
@@ -385,18 +505,63 @@ impl CatalogApi {
             }
             _ => {}
         }
-        let similar = if item.kind == MediaItemKind::Person {
-            self.get_person_items(user_id, &item.id, Some(DEFAULT_SIMILAR_LIMIT))
+
+        let local_trailers = if item.local_trailer_count.unwrap_or(0) > 0 {
+            self.get_local_trailers(user_id, &item.id)
                 .unwrap_or_default()
         } else {
-            self.get_similar_items(user_id, &item.id, Some(DEFAULT_SIMILAR_LIMIT))?
+            Vec::new()
         };
+
+        let extras = if matches!(
+            item.kind,
+            MediaItemKind::Movie | MediaItemKind::Series | MediaItemKind::Season
+        ) && item.special_feature_count != Some(0)
+        {
+            self.get_special_features(user_id, &item.id)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let (person_credits, similar) = match item.kind {
+            MediaItemKind::Person => {
+                let credits = self
+                    .get_person_items(user_id, &item.id, Some(DEFAULT_PERSON_ITEMS_LIMIT))
+                    .unwrap_or_default();
+                (credits.clone(), credits)
+            }
+            MediaItemKind::BoxSet | MediaItemKind::Folder | MediaItemKind::CollectionFolder => {
+                let children = self
+                    .get_library_items(
+                        user_id,
+                        &LibraryQuery {
+                            parent_id: Some(item.id.clone()),
+                            recursive: false,
+                            folder_first: item.kind != MediaItemKind::BoxSet,
+                            ..LibraryQuery::default()
+                        },
+                    )
+                    .map(|p| p.items)
+                    .unwrap_or_default();
+                (Vec::new(), children)
+            }
+            _ => (
+                Vec::new(),
+                self.get_similar_items(user_id, &item.id, Some(DEFAULT_SIMILAR_LIMIT))
+                    .unwrap_or_default(),
+            ),
+        };
+
         Ok(ItemDetailBundle {
             item,
             next_up,
             seasons,
             episodes,
             similar,
+            extras,
+            local_trailers,
+            person_credits,
         })
     }
 
@@ -489,22 +654,41 @@ impl CatalogApi {
         let per_cat = limit_per_category
             .unwrap_or(DEFAULT_SEARCH_CATEGORY_LIMIT)
             .max(1);
-        let primary_limit = per_cat.saturating_mul(4).to_string();
+        let primary_limit = per_cat.saturating_mul(3).to_string();
         let category_limit = per_cat.to_string();
         let items_path = format!("/Users/{uid_seg}/Items");
 
-        // Episodes and people are queried separately so multi-season series cannot crowd out
-        // movie/series hits under a shared `Limit`.
+        // Collections, episodes, and people are queried separately so Movie/Series hits
+        // cannot crowd out BoxSet or Episode results under a shared `Limit`.
         let primary_query = [
             ("SearchTerm", trimmed),
             ("Recursive", "true"),
-            ("IncludeItemTypes", "Movie,Series,BoxSet"),
+            ("IncludeItemTypes", "Movie,Series"),
             ("Limit", primary_limit.as_str()),
             ("Fields", SIMILAR_FIELDS),
             ("EnableImageTypes", IMAGE_TYPES_ALL),
             ("ImageTypeLimit", "1"),
         ];
         let mut results = bucket_items(self.fetch_item_list(&items_path, &primary_query)?, per_cat);
+
+        let collections_query = [
+            ("SearchTerm", trimmed),
+            ("Recursive", "true"),
+            ("IncludeItemTypes", "BoxSet"),
+            ("Limit", category_limit.as_str()),
+            ("Fields", SIMILAR_FIELDS),
+            ("EnableImageTypes", IMAGE_TYPES_ALL),
+            ("ImageTypeLimit", "1"),
+        ];
+        if let Ok(collections) = self.fetch_item_list(&items_path, &collections_query) {
+            push_typed_items(
+                &mut results.collections,
+                collections,
+                MediaItemKind::BoxSet,
+                per_cat,
+                true,
+            );
+        }
 
         let episodes_query = [
             ("SearchTerm", trimmed),
@@ -553,14 +737,14 @@ impl CatalogApi {
         let per_cat = limit_per_category
             .unwrap_or(DEFAULT_SEARCH_CATEGORY_LIMIT)
             .max(1);
-        let primary_limit = per_cat.saturating_mul(4).to_string();
+        let primary_limit = per_cat.saturating_mul(3).to_string();
         let category_limit = per_cat.to_string();
         let items_path = format!("/Users/{uid_seg}/Items");
 
         let primary_query = [
             ("Filters", "IsFavorite"),
             ("Recursive", "true"),
-            ("IncludeItemTypes", "Movie,Series,BoxSet"),
+            ("IncludeItemTypes", "Movie,Series"),
             ("SortBy", "SortName"),
             ("SortOrder", "Ascending"),
             ("Limit", primary_limit.as_str()),
@@ -569,6 +753,27 @@ impl CatalogApi {
             ("ImageTypeLimit", "1"),
         ];
         let mut results = bucket_items(self.fetch_item_list(&items_path, &primary_query)?, per_cat);
+
+        let collections_query = [
+            ("Filters", "IsFavorite"),
+            ("Recursive", "true"),
+            ("IncludeItemTypes", "BoxSet"),
+            ("SortBy", "SortName"),
+            ("SortOrder", "Ascending"),
+            ("Limit", category_limit.as_str()),
+            ("Fields", SIMILAR_FIELDS),
+            ("EnableImageTypes", IMAGE_TYPES_ALL),
+            ("ImageTypeLimit", "1"),
+        ];
+        if let Ok(collections) = self.fetch_item_list(&items_path, &collections_query) {
+            push_typed_items(
+                &mut results.collections,
+                collections,
+                MediaItemKind::BoxSet,
+                per_cat,
+                true,
+            );
+        }
 
         let episodes_query = [
             ("Filters", "IsFavorite"),
@@ -687,7 +892,8 @@ fn as_query_refs<'a>(owned: &'a [(&'a str, String)]) -> Vec<(&'a str, &'a str)> 
 fn item_image_path(item_id: &str, image_type: ImageType, index: Option<u32>) -> HttpResult<String> {
     let iid = encode_path_segment(item_id)?;
     let seg = image_type.as_path_segment();
-    Ok(match index {
+    let effective_idx = index.or_else(|| image_type.chapter_index());
+    Ok(match effective_idx {
         Some(idx) => format!("/Items/{iid}/Images/{seg}/{idx}"),
         None => format!("/Items/{iid}/Images/{seg}"),
     })
@@ -1087,12 +1293,13 @@ mod tests {
                         && r.contains("NameLessThan=A")
                         && r.contains("IncludeItemTypes=Movie%2CSeries")
                         && r.contains("Filters=IsUnplayed")
+                        && r.contains("Tags=Mecha%7CSeinen")
                 },
                 r#"{"Items":[{"Id":"m-1","Name":"2001","Type":"Movie","CriticRating":92.4,"DefaultSubtitleStreamIndex":-1,"Studios":[{"Name":"Metro"}],"ImageTags":{"Primary":"pt","Logo":"lt"},"Chapters":[{"Name":"Intro","StartPositionTicks":0}]}],"TotalRecordCount":99,"StartIndex":60}"#,
             )?;
             accept_json(
                 &listener,
-                |r| r.starts_with("GET /Users/u-1/Items/sr-1 "),
+                |r| r.starts_with("GET /Users/u-1/Items/sr-1?Fields="),
                 r#"{"Id":"sr-1","Name":"SciShow","Type":"Series"}"#,
             )?;
             accept_json(
@@ -1112,16 +1319,42 @@ mod tests {
             )?;
             accept_json(
                 &listener,
+                |r| r.starts_with("GET /Users/u-1/Items/sr-1/SpecialFeatures?"),
+                r#"[{"Id":"sp-1","Name":"NCOP","Type":"Video"}]"#,
+            )?;
+            accept_json(
+                &listener,
                 |r| r.starts_with("GET /Items/sr-1/Similar?"),
                 r#"{"Items":[{"Id":"sr-2","Name":"OtherShow","Type":"Series"}]}"#,
             )?;
             accept_json(
                 &listener,
+                |r| r.starts_with("GET /Users/u-1/Items/va-1?Fields="),
+                r#"{"Id":"va-1","Name":"Voice Actor","Type":"Person"}"#,
+            )?;
+            accept_json(
+                &listener,
                 |r| {
-                    r.contains("SearchTerm=Star")
-                        && r.contains("IncludeItemTypes=Movie%2CSeries%2CBoxSet")
+                    r.contains("PersonIds=va-1")
+                        && r.contains("IncludeItemTypes=Movie%2CSeries")
+                        && r.contains("Limit=40")
                 },
+                r#"{"Items":[{"Id":"an-1","Name":"Code Geass","Type":"Series"}]}"#,
+            )?;
+            accept_json(
+                &listener,
+                |r| r.starts_with("GET /Items/Filters2?UserId=u-1"),
+                r#"{"Genres":["Action",{"Name":"Sci-Fi"}],"Tags":["Mecha","Time Travel"],"Years":[2006,2024]}"#,
+            )?;
+            accept_json(
+                &listener,
+                |r| r.contains("SearchTerm=Star") && r.contains("IncludeItemTypes=Movie%2CSeries"),
                 r#"{"Items":[{"Id":"m-2","Name":"Star Film","Type":"Movie"},{"Id":"sr-9","Name":"Star Trek","Type":"Series"}]}"#,
+            )?;
+            accept_json(
+                &listener,
+                |r| r.contains("SearchTerm=Star") && r.contains("IncludeItemTypes=BoxSet"),
+                r#"{"Items":[{"Id":"bx-1","Name":"Star Saga","Type":"BoxSet"}]}"#,
             )?;
             accept_json(
                 &listener,
@@ -1173,6 +1406,7 @@ mod tests {
                 sort_by: SortField::DateCreated,
                 sort_order: SortOrder::Descending,
                 filters: vec![ItemFilter::IsUnplayed],
+                tags: vec!["Mecha".to_string(), "Seinen".to_string()],
                 name_starts_with: Some("#".to_string()),
                 start_index: 60,
                 limit: 30,
@@ -1190,13 +1424,38 @@ mod tests {
         assert_eq!(bundle.next_up.as_ref().map(|i| i.id.as_str()), Some("ep-3"));
         assert_eq!(bundle.seasons.len(), 1);
         assert_eq!(bundle.episodes.len(), 1);
+        assert_eq!(bundle.extras.len(), 1);
         assert_eq!(bundle.similar.len(), 1);
+
+        let person_bundle = api.get_item_detail_bundle("u-1", "va-1")?;
+        assert_eq!(person_bundle.person_credits.len(), 1);
+        assert_eq!(person_bundle.person_appears_in()[0].id, "an-1");
+
+        let filters = api.get_library_filters("u-1", Some("v-1"), &[MediaItemKind::Series])?;
+        assert_eq!(
+            filters.genres,
+            vec!["Action".to_string(), "Sci-Fi".to_string()]
+        );
+        assert_eq!(
+            filters.tags,
+            vec!["Mecha".to_string(), "Time Travel".to_string()]
+        );
+        assert_eq!(filters.years, vec![2006, 2024]);
 
         let found = api.search_items("u-1", "Star", Some(5))?;
         assert_eq!(found.movies.len(), 1);
         assert_eq!(found.series.len(), 1);
+        assert_eq!(found.collections.len(), 1);
         assert_eq!(found.episodes.len(), 1);
         assert_eq!(found.people[0].kind, MediaItemKind::Person);
+
+        let ch_url = api.item_image_url(
+            "ep-1",
+            ImageType::Chapter(3),
+            &ImageUrlParams::chapter_preset(3, Some("ch-tag")),
+        )?;
+        assert!(ch_url.contains("/Items/ep-1/Images/Chapter/3?maxWidth=480"));
+        assert!(ch_url.contains("tag=ch-tag"));
 
         let unk_page = api.get_library_items(
             "u-1",
@@ -1228,6 +1487,7 @@ mod tests {
             ("NEXT_UP_FIELDS", NEXT_UP_FIELDS),
             ("LATEST_FIELDS", LATEST_FIELDS),
             ("LIBRARY_FIELDS", LIBRARY_FIELDS),
+            ("DETAIL_FIELDS", DETAIL_FIELDS),
         ] {
             let parts: Vec<&str> = fields.split(',').collect();
             for req in required {
@@ -1236,6 +1496,30 @@ mod tests {
                     "{name} missing required artwork field {req}"
                 );
             }
+        }
+        let detail_parts: Vec<&str> = DETAIL_FIELDS.split(',').collect();
+        for req in [
+            "Tags",
+            "Genres",
+            "Studios",
+            "People",
+            "Chapters",
+            "Taglines",
+            "OriginalTitle",
+            "Status",
+            "PremiereDate",
+            "EndDate",
+            "OfficialRating",
+            "CommunityRating",
+            "CriticRating",
+            "ProductionLocations",
+            "MediaSources",
+            "MediaStreams",
+        ] {
+            assert!(
+                detail_parts.contains(&req),
+                "DETAIL_FIELDS missing required field {req}"
+            );
         }
     }
 }

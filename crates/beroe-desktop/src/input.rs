@@ -515,8 +515,9 @@ pub fn translate_keyboard_key(
         Keycode::Down => Some(KeyCode::Down),
         Keycode::Left => Some(KeyCode::Left),
         Keycode::Right => Some(KeyCode::Right),
-        Keycode::Return | Keycode::KpEnter => Some(KeyCode::Ok),
+        Keycode::Return | Keycode::KpEnter | Keycode::Select => Some(KeyCode::Ok),
         Keycode::Escape | Keycode::AcBack => Some(KeyCode::Back),
+        kc if matches!(kc.into_i32(), 461 | 0x0100_01CD) => Some(KeyCode::Back),
         Keycode::Home | Keycode::AcHome => Some(KeyCode::Home),
         Keycode::End => Some(KeyCode::End),
         Keycode::Menu | Keycode::Application => Some(KeyCode::Menu),
@@ -529,21 +530,27 @@ pub fn translate_keyboard_key(
         Keycode::Pause => Some(KeyCode::Pause),
 
         Keycode::AudioPlay => Some(KeyCode::PlayPause),
-        Keycode::AudioStop => Some(KeyCode::Stop),
+        Keycode::AudioStop | Keycode::Stop => Some(KeyCode::Stop),
         Keycode::AudioNext => Some(KeyCode::NextTrack),
         Keycode::AudioPrev => Some(KeyCode::PreviousTrack),
         Keycode::AudioMute | Keycode::Mute => Some(KeyCode::Mute),
         Keycode::VolumeUp => Some(KeyCode::VolumeUp),
         Keycode::VolumeDown => Some(KeyCode::VolumeDown),
-        // Raw SDLK_AUDIOREWIND / SDLK_AUDIOFASTFORWARD scancode-masked keycodes.
+        // Raw SDLK_AUDIOREWIND / SDLK_AUDIOFASTFORWARD / XF86Subtitle keycodes.
         kc if kc.into_i32() == ((1 << 30) | 285) => Some(KeyCode::Rewind),
         kc if kc.into_i32() == ((1 << 30) | 286) => Some(KeyCode::FastForward),
+        kc if matches!(kc.into_i32(), 460 | 0x0100_01CC | 0x1008_FF9A) => Some(KeyCode::Subtitles),
 
         Keycode::F1 => Some(KeyCode::Red),
         Keycode::F2 => Some(KeyCode::Green),
         Keycode::F3 => Some(KeyCode::Yellow),
         Keycode::F4 => Some(KeyCode::Blue),
+        Keycode::F5 => Some(KeyCode::Play),
+        Keycode::F6 => Some(KeyCode::Stop),
+        Keycode::F7 => Some(KeyCode::Subtitles),
         Keycode::F8 => Some(KeyCode::Info),
+        Keycode::F9 => Some(KeyCode::ChannelDown),
+        Keycode::F10 => Some(KeyCode::ChannelUp),
 
         _ if !text_input_active && !ctrl_or_gui && !alt => match keycode {
             Keycode::Space => Some(KeyCode::Space),
@@ -666,6 +673,18 @@ mod tests {
             (Keycode::K, Mod::NOMOD, true, None),
             (Keycode::Num5, Mod::NOMOD, false, Some(KeyCode::Digit5)),
             (Keycode::F1, Mod::NOMOD, true, Some(KeyCode::Red)),
+            (Keycode::F2, Mod::NOMOD, true, Some(KeyCode::Green)),
+            (Keycode::F3, Mod::NOMOD, true, Some(KeyCode::Yellow)),
+            (Keycode::F4, Mod::NOMOD, true, Some(KeyCode::Blue)),
+            (Keycode::F5, Mod::NOMOD, true, Some(KeyCode::Play)),
+            (Keycode::Pause, Mod::NOMOD, true, Some(KeyCode::Pause)),
+            (Keycode::F6, Mod::NOMOD, true, Some(KeyCode::Stop)),
+            (Keycode::J, Mod::NOMOD, false, Some(KeyCode::Rewind)),
+            (Keycode::L, Mod::NOMOD, false, Some(KeyCode::FastForward)),
+            (Keycode::F7, Mod::NOMOD, true, Some(KeyCode::Subtitles)),
+            (Keycode::F8, Mod::NOMOD, true, Some(KeyCode::Info)),
+            (Keycode::F9, Mod::NOMOD, true, Some(KeyCode::ChannelDown)),
+            (Keycode::F10, Mod::NOMOD, true, Some(KeyCode::ChannelUp)),
         ];
         for (kc, m, text, expected) in cases {
             assert_eq!(translate_keyboard_key(kc, m, text), expected);

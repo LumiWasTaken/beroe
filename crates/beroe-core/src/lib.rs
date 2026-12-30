@@ -34,7 +34,8 @@ pub use cache::{
 pub use catalog::{
     CatalogApi, ImageFormat, ImageUrlParams, DEFAULT_BACKDROP_MAX_WIDTH, DEFAULT_BACKDROP_QUALITY,
     DEFAULT_CARD_MAX_WIDTH, DEFAULT_IMAGE_QUALITY, DEFAULT_LATEST_LIMIT, DEFAULT_NEXT_UP_LIMIT,
-    DEFAULT_RESUME_LIMIT, DEFAULT_SEARCH_CATEGORY_LIMIT, DEFAULT_SIMILAR_LIMIT,
+    DEFAULT_PERSON_ITEMS_LIMIT, DEFAULT_RESUME_LIMIT, DEFAULT_SEARCH_CATEGORY_LIMIT,
+    DEFAULT_SIMILAR_LIMIT, DETAIL_FIELDS,
 };
 pub use discovery::{
     candidate_server_urls, connect_and_verify_server, discover_lan_servers, discover_servers_at,
@@ -132,6 +133,7 @@ pub fn artwork_request_from_params(
 ) -> ArtworkRequest {
     let default_width = match image_type {
         ImageType::Backdrop => DEFAULT_BACKDROP_MAX_WIDTH,
+        ImageType::Chapter(_) => 480,
         _ => DEFAULT_CARD_MAX_WIDTH,
     };
     let clean_tag = params
@@ -144,7 +146,7 @@ pub fn artwork_request_from_params(
         server_scope: None,
         item_id: item_id.into(),
         image_type,
-        image_index: params.image_index,
+        image_index: params.image_index.or_else(|| image_type.chapter_index()),
         tag: clean_tag,
         max_width: params.max_width.filter(|&w| w > 0).unwrap_or(default_width),
         max_height: params.max_height.filter(|&h| h > 0),
@@ -378,6 +380,38 @@ impl JellyfinClient {
         Ok(self.catalog().get_library_items(&uid, query)?)
     }
 
+    pub fn library_filters(
+        &self,
+        parent_id: Option<&str>,
+        include_item_types: &[MediaItemKind],
+    ) -> CoreResult<LibraryFilters> {
+        let uid = self.require_user_id()?;
+        Ok(self
+            .catalog()
+            .get_library_filters(&uid, parent_id, include_item_types)?)
+    }
+
+    pub fn genres(
+        &self,
+        parent_id: Option<&str>,
+        include_item_types: &[MediaItemKind],
+    ) -> CoreResult<Vec<String>> {
+        let uid = self.require_user_id()?;
+        Ok(self
+            .catalog()
+            .get_genres(&uid, parent_id, include_item_types)?)
+    }
+
+    pub fn special_features(&self, item_id: &str) -> CoreResult<Vec<MediaItem>> {
+        let uid = self.require_user_id()?;
+        Ok(self.catalog().get_special_features(&uid, item_id)?)
+    }
+
+    pub fn local_trailers(&self, item_id: &str) -> CoreResult<Vec<MediaItem>> {
+        let uid = self.require_user_id()?;
+        Ok(self.catalog().get_local_trailers(&uid, item_id)?)
+    }
+
     pub fn item_detail(&self, item_id: &str) -> CoreResult<MediaItem> {
         let uid = self.require_user_id()?;
         Ok(self.catalog().get_item_detail(&uid, item_id)?)
@@ -534,19 +568,21 @@ impl JellyfinClient {
             .ok_or_else(|| PlaybackError::InvalidRequest {
                 reason: format!("unknown subtitle stream {stream_index}"),
             })?;
-        let url = match stream.delivery_url.as_deref().filter(|s| !s.is_empty()) {
-            Some(existing) => existing.to_string(),
-            None => {
-                self.playback()
-                    .subtitle_stream_url(&plan.item_id, &plan.media_source_id, stream)?
-            }
+        let url =
+            self.playback()
+                .subtitle_stream_url(&plan.item_id, &plan.media_source_id, stream)?;
+        let format_hint = if matches!(stream.codec.to_ascii_lowercase().as_str(), "vtt" | "webvtt")
+        {
+            "vtt"
+        } else {
+            "srt"
         };
         Ok(fetch_subtitle_track_data(
             &self.http,
             stream.index,
             stream.language.clone(),
             &url,
-            Some(stream.codec.as_str()),
+            Some(format_hint),
         )?)
     }
 
