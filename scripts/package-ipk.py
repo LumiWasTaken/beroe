@@ -174,10 +174,10 @@ def should_skip_app_file(rel_path: Path) -> bool:
     return False
 
 
-def add_tar_dir(tf: tarfile.TarFile, arcname: str, mtime: int) -> None:
+def add_tar_dir(tf: tarfile.TarFile, arcname: str, mtime: int, mode: int = 0o755) -> None:
     ti = tarfile.TarInfo(name=arcname)
     ti.type = tarfile.DIRTYPE
-    ti.mode = 0o755
+    ti.mode = mode
     ti.uid = 0
     ti.gid = 0
     ti.uname = "root"
@@ -306,7 +306,7 @@ def collect_data_tar_gz(
     raw_tar_io = io.BytesIO()
     with tarfile.open(fileobj=raw_tar_io, mode="w", format=tarfile.USTAR_FORMAT) as tf:
 
-        def ensure_dir(path_obj: Path) -> None:
+        def ensure_dir(path_obj: Path, leaf_mode: int = 0o755) -> None:
             ancestors: list[Path] = []
             cur = path_obj
             while str(cur) not in ("", "."):
@@ -315,10 +315,11 @@ def collect_data_tar_gz(
             if "." not in created_dirs:
                 add_tar_dir(tf, "./", mtime)
                 created_dirs.add(".")
-            for anc in reversed(ancestors):
+            for idx, anc in enumerate(reversed(ancestors)):
                 key = anc.as_posix()
                 if key not in created_dirs:
-                    add_tar_dir(tf, f"./{key}", mtime)
+                    is_leaf = idx == len(ancestors) - 1
+                    add_tar_dir(tf, f"./{key}", mtime, leaf_mode if is_leaf else 0o755)
                     created_dirs.add(key)
 
         def put_bytes(rel_under_app: Path, payload: bytes, mode: int) -> None:
@@ -341,7 +342,11 @@ def collect_data_tar_gz(
             add_tar_symlink(tf, arc, target, mtime)
             added_files.add(arc)
 
-        ensure_dir(Path("usr") / "palm" / "applications" / app_id)
+        # webOS jailer runs each app under an isolated dynamic UID (prisoner);
+        # pre-create writable config/ and cache/ dirs while keeping bin/ 0755 root.
+        ensure_dir(Path("usr") / "palm" / "applications" / app_id, 0o777)
+        ensure_dir(Path("usr") / "palm" / "applications" / app_id / "config", 0o777)
+        ensure_dir(Path("usr") / "palm" / "applications" / app_id / "cache", 0o777)
         ensure_dir(Path("usr") / "palm" / "applications" / app_id / "lib")
 
         appinfo_bytes = (json.dumps(appinfo, indent=2) + "\n").encode("utf-8")

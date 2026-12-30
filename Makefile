@@ -58,7 +58,7 @@ ipk: build-webos
 deploy: ipk
 	$(call require_tv_host)
 	$(SCP) $(IPK_PATH) $(TV_HOST):/tmp/$(APP_ID).ipk
-	$(SSH) 'luna-send -n 10 -f luna://com.webos.appInstallService/dev/install "{\"id\":\"$(APP_ID)\",\"ipkUrl\":\"/tmp/$(APP_ID).ipk\",\"subscribe\":true}" && rm -f /tmp/$(APP_ID).ipk'
+	$(SSH) 'rm -rf $(TV_APP_DIR)/bin/$(BIN_NAME) && luna-send -n 1 luna://com.webos.appInstallService/dev/install "{\"id\":\"$(APP_ID)\",\"ipkUrl\":\"/tmp/$(APP_ID).ipk\",\"subscribe\":false}" && for i in $$(seq 1 20); do [ -x $(TV_APP_DIR)/bin/$(BIN_NAME) ] && break; sleep 1; done && rm -f /tmp/$(APP_ID).ipk'
 
 deploy-opkg: ipk
 	$(call require_tv_host)

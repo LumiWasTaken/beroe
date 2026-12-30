@@ -139,6 +139,25 @@ impl PlatformServices for WebOsPlatformServices {
     }
 }
 
+fn is_writable_or_creatable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".beroe-write-probe");
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 fn resolve_storage_dirs(app_id: &str) -> (PathBuf, PathBuf) {
     if let Ok(explicit_cfg) = std::env::var("BEROE_CONFIG_DIR") {
         let cfg = PathBuf::from(explicit_cfg);
@@ -148,22 +167,41 @@ fn resolve_storage_dirs(app_id: &str) -> (PathBuf, PathBuf) {
         return (cfg, cache);
     }
 
-    let webos_dev_app = PathBuf::from("/media/developer/apps/usr/palm/applications").join(app_id);
-    if Path::new("/media/developer/apps").is_dir() || webos_dev_app.is_dir() {
-        return (webos_dev_app.join("config"), webos_dev_app.join("cache"));
+    let mut candidates = Vec::with_capacity(4);
+    if let Ok(home) = std::env::var("HOME") {
+        let home_path = PathBuf::from(&home);
+        if home.contains("/usr/palm/applications/") {
+            candidates.push((home_path.join("config"), home_path.join("cache")));
+        }
+    }
+    for root in [
+        "/media/developer/apps/usr/palm/applications",
+        "/media/cryptofs/apps/usr/palm/applications",
+    ] {
+        let app_dir = Path::new(root).join(app_id);
+        if app_dir.is_dir() {
+            candidates.push((app_dir.join("config"), app_dir.join("cache")));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home_path = PathBuf::from(home);
+        let cfg_base = std::env::var("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home_path.join(".config"));
+        let cache_base = std::env::var("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home_path.join(".cache"));
+        candidates.push((cfg_base.join("beroe"), cache_base.join("beroe")));
     }
 
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir());
-    let cfg_base = std::env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home.join(".config"));
-    let cache_base = std::env::var("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home.join(".cache"));
+    for (cfg, cache) in candidates {
+        if is_writable_or_creatable(&cfg) && is_writable_or_creatable(&cache) {
+            return (cfg, cache);
+        }
+    }
 
-    (cfg_base.join("beroe"), cache_base.join("beroe"))
+    let fallback = std::env::temp_dir().join(format!("beroe-{app_id}"));
+    (fallback.join("config"), fallback.join("cache"))
 }
 
 fn detect_webos_device_name() -> String {
