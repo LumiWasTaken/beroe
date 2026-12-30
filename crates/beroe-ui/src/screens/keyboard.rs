@@ -288,6 +288,22 @@ pub trait ScreenCanvas {
     /// Returns `false` when `cache_key` is not resident in GPU memory so callers can render a fallback.
     fn draw_image(&mut self, rect: UiRect, cache_key: &str, radius: f32, alpha: f32) -> bool;
 
+    fn draw_image_tinted(
+        &mut self,
+        rect: UiRect,
+        cache_key: &str,
+        radius: f32,
+        tint: UiColor,
+    ) -> bool {
+        let max_rgb = tint.r.max(tint.g).max(tint.b);
+        let alpha = (f32::from(tint.a) / 255.0) * (f32::from(max_rgb) / 255.0);
+        self.draw_image(rect, cache_key, radius, alpha)
+    }
+
+    fn is_image_resident(&self, _cache_key: &str) -> bool {
+        false
+    }
+
     fn draw_text(&mut self, pos: (f32, f32), text: &str, style: TextStyle);
 
     fn push_clip(&mut self, rect: UiRect);
@@ -407,6 +423,10 @@ impl ScreenCanvas for DrawCommandList {
             alpha,
         });
         resident
+    }
+
+    fn is_image_resident(&self, cache_key: &str) -> bool {
+        self.resident_textures.contains(cache_key)
     }
 
     fn draw_text(&mut self, pos: (f32, f32), text: &str, style: TextStyle) {
@@ -597,72 +617,72 @@ pub fn paint_checkmark_glyph(
     }
 }
 
-pub fn paint_media_card(canvas: &mut dyn ScreenCanvas, spec: &MediaCardSpec<'_>) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardPass {
+    FallbackSurface,
+    Poster,
+    Overlay,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaCardLayer {
+    ArtworkAndSurface,
+    ChromeAndBadges,
+    Labels,
+}
+
+#[inline]
+fn scaled_card_rect(spec: &MediaCardSpec<'_>) -> (f32, UiRect) {
     let eased = ease_out_cubic(spec.focus_progress);
     let scale = 1.0 + (CARD_FOCUS_SCALE - 1.0) * eased;
-    let img_rect = spec.image_rect.scaled_from_center(scale);
+    (eased, spec.image_rect.scaled_from_center(scale))
+}
 
-    if eased > 0.01 {
-        canvas.draw_quad(
-            img_rect.expand(6.0, 6.0),
-            QuadStyle::solid(UiColor::TRANSPARENT, FOCUS_RING_RADIUS)
-                .with_border(4.0, TvColors::ACCENT.with_alpha(eased))
-                .with_shadow(12.0 * eased, TvColors::ACCENT.with_alpha(0.28 * eased)),
-        );
-    }
-
-    let base_fill = if spec.image_cache_key.is_some() {
-        TvColors::BG_PAPER
+#[inline]
+fn format_unplayed_badge(count: u32) -> std::borrow::Cow<'static, str> {
+    if count > 99 {
+        std::borrow::Cow::Borrowed("99+")
     } else {
-        TvColors::procedural_card_color(spec.fallback_seed)
-    };
-    canvas.draw_quad(
-        img_rect,
-        QuadStyle::solid(base_fill, CARD_CORNER_RADIUS).with_shadow(5.0, TvColors::CARD_SHADOW),
-    );
+        std::borrow::Cow::Owned(count.to_string())
+    }
+}
 
-    let image_resident = match spec.image_cache_key {
+pub fn paint_media_card_poster(canvas: &mut dyn ScreenCanvas, spec: &MediaCardSpec<'_>) -> bool {
+    let (_, img_rect) = scaled_card_rect(spec);
+    match spec.image_cache_key {
         Some(key) if !key.is_empty() => canvas.draw_image(img_rect, key, CARD_CORNER_RADIUS, 1.0),
         _ => false,
-    };
+    }
+}
 
-    if !image_resident {
-        let fallback_tint = TvColors::procedural_card_color(spec.fallback_seed);
-        canvas.draw_gradient(
-            img_rect,
-            fallback_tint.with_alpha(0.85),
-            TvColors::BG_SURFACE.with_alpha(0.95),
-            true,
-            CARD_CORNER_RADIUS,
+pub fn paint_media_card_labels_with_residency(
+    canvas: &mut dyn ScreenCanvas,
+    spec: &MediaCardSpec<'_>,
+    image_resident: bool,
+) {
+    let (eased, img_rect) = scaled_card_rect(spec);
+
+    if !image_resident && !spec.overlay_center_label {
+        let (cx, cy) = img_rect.center();
+        let title_size = match spec.aspect {
+            CardAspect::Thumb16x9 => 20.0,
+            _ => 18.0,
+        };
+        canvas.draw_text(
+            (cx, cy - title_size * 0.65),
+            spec.primary_text,
+            TextStyle::new(
+                title_size,
+                TvColors::TEXT_PRIMARY.with_alpha(0.90),
+                FontWeight::Bold,
+            )
+            .with_align(TextAlign::Center)
+            .with_max_width((img_rect.w - 28.0).max(40.0)),
         );
-        if !spec.overlay_center_label {
-            let (cx, cy) = img_rect.center();
-            let title_size = match spec.aspect {
-                CardAspect::Thumb16x9 => 20.0,
-                _ => 18.0,
-            };
-            canvas.draw_text(
-                (cx, cy - title_size * 0.65),
-                spec.primary_text,
-                TextStyle::new(
-                    title_size,
-                    TvColors::TEXT_PRIMARY.with_alpha(0.90),
-                    FontWeight::Bold,
-                )
-                .with_align(TextAlign::Center)
-                .with_max_width((img_rect.w - 28.0).max(40.0)),
-            );
-        }
     }
 
     if spec.overlay_center_label {
-        canvas.draw_gradient(
-            img_rect,
-            UiColor::rgba(16, 16, 16, 55),
-            UiColor::rgba(16, 16, 16, 195),
-            true,
-            CARD_CORNER_RADIUS,
-        );
         let (cx, cy) = img_rect.center();
         canvas.draw_text(
             (cx, cy - 13.0),
@@ -673,24 +693,8 @@ pub fn paint_media_card(canvas: &mut dyn ScreenCanvas, spec: &MediaCardSpec<'_>)
         );
     }
 
-    let ratio = spec.progress_ratio.clamp(0.0, 1.0);
-    if ratio > 0.005 && !spec.played {
-        let bar_h = 5.0;
-        let track_rect = UiRect::new(img_rect.x, img_rect.bottom() - bar_h, img_rect.w, bar_h);
-        canvas.draw_quad(track_rect, QuadStyle::solid(TvColors::PROGRESS_TRACK, 2.0));
-        let fill_w = (img_rect.w * ratio).max(4.0).min(img_rect.w);
-        canvas.draw_quad(
-            UiRect::new(track_rect.x, track_rect.y, fill_w, bar_h),
-            QuadStyle::solid(TvColors::ACCENT, 2.0),
-        );
-    }
-
     if let Some(count) = spec.unplayed_count.filter(|c| *c > 0) {
-        let label = if count > 99 {
-            "99+".to_string()
-        } else {
-            count.to_string()
-        };
+        let label = format_unplayed_badge(count);
         let text_w = canvas.measure_text(&label, 14.5, FontWeight::Bold);
         let badge_h = 28.0;
         let badge_w = (text_w + 16.0).max(badge_h);
@@ -700,32 +704,12 @@ pub fn paint_media_card(canvas: &mut dyn ScreenCanvas, spec: &MediaCardSpec<'_>)
             badge_w,
             badge_h,
         );
-        canvas.draw_quad(
-            badge_rect,
-            QuadStyle::solid(TvColors::ACCENT, badge_h * 0.5)
-                .with_shadow(4.0, TvColors::CARD_SHADOW),
-        );
         canvas.draw_text(
             (badge_rect.center().0, badge_rect.y + 5.5),
             &label,
             TextStyle::new(14.5, TvColors::ACCENT_CONTRAST, FontWeight::Bold)
                 .with_align(TextAlign::Center),
         );
-    } else if spec.played {
-        let badge_d = 28.0;
-        let badge_rect = UiRect::new(
-            img_rect.right() - badge_d - 8.0,
-            img_rect.y + 8.0,
-            badge_d,
-            badge_d,
-        );
-        canvas.draw_quad(
-            badge_rect,
-            QuadStyle::solid(TvColors::ACCENT, badge_d * 0.5)
-                .with_shadow(4.0, TvColors::CARD_SHADOW),
-        );
-        let (cx, cy) = badge_rect.center();
-        paint_checkmark_glyph(canvas, cx - 1.0, cy + 0.5, 14.0, TvColors::ACCENT_CONTRAST);
     }
 
     if !spec.overlay_center_label {
@@ -758,6 +742,135 @@ pub fn paint_media_card(canvas: &mut dyn ScreenCanvas, spec: &MediaCardSpec<'_>)
             );
         }
     }
+}
+
+pub fn paint_media_card_pass(
+    canvas: &mut dyn ScreenCanvas,
+    spec: &MediaCardSpec<'_>,
+    pass: CardPass,
+) {
+    let (eased, img_rect) = scaled_card_rect(spec);
+    match pass {
+        CardPass::FallbackSurface => {
+            let resident = spec
+                .image_cache_key
+                .is_some_and(|k| !k.is_empty() && canvas.is_image_resident(k));
+            if resident {
+                canvas.draw_quad(
+                    img_rect,
+                    QuadStyle::solid(TvColors::BG_CARD, CARD_CORNER_RADIUS),
+                );
+            } else {
+                let fallback_tint = TvColors::procedural_card_color(spec.fallback_seed);
+                canvas.draw_gradient(
+                    img_rect,
+                    fallback_tint.with_alpha(0.85),
+                    TvColors::BG_SURFACE.with_alpha(0.95),
+                    true,
+                    CARD_CORNER_RADIUS,
+                );
+            }
+        }
+        CardPass::Poster => {
+            let _ = paint_media_card_poster(canvas, spec);
+        }
+        CardPass::Overlay => {
+            if spec.overlay_center_label {
+                canvas.draw_gradient(
+                    img_rect,
+                    UiColor::rgba(16, 16, 16, 55),
+                    UiColor::rgba(16, 16, 16, 195),
+                    true,
+                    CARD_CORNER_RADIUS,
+                );
+            }
+
+            let ratio = spec.progress_ratio.clamp(0.0, 1.0);
+            if ratio > 0.005 && !spec.played {
+                let bar_h = 5.0;
+                let track_rect =
+                    UiRect::new(img_rect.x, img_rect.bottom() - bar_h, img_rect.w, bar_h);
+                canvas.draw_quad(track_rect, QuadStyle::solid(TvColors::PROGRESS_TRACK, 2.0));
+                let fill_w = (img_rect.w * ratio).max(4.0).min(img_rect.w);
+                canvas.draw_quad(
+                    UiRect::new(track_rect.x, track_rect.y, fill_w, bar_h),
+                    QuadStyle::solid(TvColors::ACCENT, 2.0),
+                );
+            }
+
+            if let Some(count) = spec.unplayed_count.filter(|c| *c > 0) {
+                let label = format_unplayed_badge(count);
+                let text_w = canvas.measure_text(&label, 14.5, FontWeight::Bold);
+                let badge_h = 28.0;
+                let badge_w = (text_w + 16.0).max(badge_h);
+                let badge_rect = UiRect::new(
+                    img_rect.right() - badge_w - 8.0,
+                    img_rect.y + 8.0,
+                    badge_w,
+                    badge_h,
+                );
+                canvas.draw_quad(
+                    badge_rect,
+                    QuadStyle::solid(TvColors::ACCENT, badge_h * 0.5),
+                );
+            } else if spec.played {
+                let badge_d = 28.0;
+                let badge_rect = UiRect::new(
+                    img_rect.right() - badge_d - 8.0,
+                    img_rect.y + 8.0,
+                    badge_d,
+                    badge_d,
+                );
+                canvas.draw_quad(
+                    badge_rect,
+                    QuadStyle::solid(TvColors::ACCENT, badge_d * 0.5),
+                );
+                let (cx, cy) = badge_rect.center();
+                paint_checkmark_glyph(canvas, cx - 1.0, cy + 0.5, 14.0, TvColors::ACCENT_CONTRAST);
+            }
+
+            if eased > 0.01 {
+                canvas.draw_quad(
+                    img_rect.expand(6.0, 6.0),
+                    QuadStyle::solid(UiColor::TRANSPARENT, FOCUS_RING_RADIUS)
+                        .with_border(4.0, TvColors::ACCENT.with_alpha(eased))
+                        .with_shadow(12.0 * eased, TvColors::ACCENT.with_alpha(0.28 * eased)),
+                );
+            }
+        }
+        CardPass::Text => {
+            let resident = spec
+                .image_cache_key
+                .is_some_and(|k| !k.is_empty() && canvas.is_image_resident(k));
+            paint_media_card_labels_with_residency(canvas, spec, resident);
+        }
+    }
+}
+
+pub fn paint_media_card_layer(
+    canvas: &mut dyn ScreenCanvas,
+    spec: &MediaCardSpec<'_>,
+    layer: MediaCardLayer,
+) {
+    match layer {
+        MediaCardLayer::ArtworkAndSurface => {
+            paint_media_card_pass(canvas, spec, CardPass::FallbackSurface);
+            paint_media_card_pass(canvas, spec, CardPass::Poster);
+        }
+        MediaCardLayer::ChromeAndBadges => {
+            paint_media_card_pass(canvas, spec, CardPass::Overlay);
+        }
+        MediaCardLayer::Labels => {
+            paint_media_card_pass(canvas, spec, CardPass::Text);
+        }
+    }
+}
+
+pub fn paint_media_card(canvas: &mut dyn ScreenCanvas, spec: &MediaCardSpec<'_>) {
+    paint_media_card_pass(canvas, spec, CardPass::FallbackSurface);
+    let image_resident = paint_media_card_poster(canvas, spec);
+    paint_media_card_pass(canvas, spec, CardPass::Overlay);
+    paint_media_card_labels_with_residency(canvas, spec, image_resident);
 }
 
 pub fn paint_tv_button(
@@ -873,25 +986,25 @@ const URL_QUICK_TOKENS: [&str; 8] = [
     "http://", "https://", ":8096", ".local", ".lan", ".com", "/", ":",
 ];
 
-const LOWER_ROWS: [[&str; 10]; 4] = [
-    ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
-    ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
-    ["a", "s", "d", "f", "g", "h", "j", "k", "l", "-"],
-    ["z", "x", "c", "v", "b", "n", "m", ".", "_", "/"],
+const LOWER_ROWS: [&[&str]; 4] = [
+    &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+    &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
+    &["a", "s", "d", "f", "g", "h", "j", "k", "l", "-"],
+    &["z", "x", "c", "v", "b", "n", "m", ".", "_", "/"],
 ];
 
-const UPPER_ROWS: [[&str; 10]; 4] = [
-    ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
-    ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
-    ["A", "S", "D", "F", "G", "H", "J", "K", "L", "@"],
-    ["Z", "X", "C", "V", "B", "N", "M", ":", "-", "/"],
+const UPPER_ROWS: [&[&str]; 4] = [
+    &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+    &["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
+    &["A", "S", "D", "F", "G", "H", "J", "K", "L", "@"],
+    &["Z", "X", "C", "V", "B", "N", "M", ".", "_", "/"],
 ];
 
-const SYMBOL_ROWS: [[&str; 10]; 4] = [
-    ["!", "@", "#", "$", "%", "^", "&", "*", "(", ")"],
-    ["-", "_", "=", "+", "[", "]", "{", "}", "\\", "|"],
-    [";", ":", "'", "\"", ",", ".", "<", ">", "/", "?"],
-    ["~", "`", "0", "1", "2", "3", "4", "5", "8", "9"],
+const SYMBOL_ROWS: [&[&str]; 4] = [
+    &["!", "@", "#", "$", "%", "^", "&", "*", "(", ")"],
+    &["-", "_", "=", "+", "[", "]", "{", "}", "\\", "|"],
+    &[";", ":", "'", "\"", ",", ".", "<", ">", "/", "?"],
+    &["~", "`", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"],
 ];
 
 #[derive(Clone, Debug)]
@@ -1002,6 +1115,11 @@ impl OnScreenKeyboard {
 
     pub const fn focused_key(&self) -> (usize, usize) {
         (self.focused_row, self.focused_col)
+    }
+
+    #[inline]
+    pub fn is_animating(&self, has_focus: bool) -> bool {
+        has_focus || (self.focus_anim - 1.0).abs() > 0.005
     }
 
     pub fn tick(&mut self, dt_sec: f32) {
@@ -1248,7 +1366,7 @@ impl OnScreenKeyboard {
                 self.layer = match self.layer {
                     KeyboardLayer::Lower => KeyboardLayer::Upper,
                     KeyboardLayer::Upper => KeyboardLayer::Lower,
-                    KeyboardLayer::Symbols => KeyboardLayer::Upper,
+                    KeyboardLayer::Symbols => KeyboardLayer::Lower,
                 };
                 KeyboardEvent::Consumed
             }
@@ -1313,9 +1431,11 @@ impl OnScreenKeyboard {
 
         match event {
             InputEvent::KeyDown { key, .. } => {
-                // Physical keyboards and SDL2 emit both KeyDown(DigitN) and TextInput("N") per press.
-                if let Some(digit) = key.digit_value() {
-                    let ch = char::from(b'0' + digit);
+                let dedup_char = key
+                    .digit_value()
+                    .map(|d| char::from(b'0' + d))
+                    .or_else(|| (*key == KeyCode::Space).then_some(' '));
+                if let Some(ch) = dedup_char {
                     if self.suppress_next_keydown_digit.take() == Some(ch) {
                         self.digit_dedup_ttl_sec = 0.0;
                         return KeyboardEvent::Consumed;
@@ -1331,8 +1451,9 @@ impl OnScreenKeyboard {
 
                 match key {
                     KeyCode::Back => KeyboardEvent::Cancelled,
-                    KeyCode::Backspace => {
+                    KeyCode::Backspace | KeyCode::Red | KeyCode::Rewind => {
                         if self.backspace() {
+                            self.caret_blink_sec = 0.0;
                             KeyboardEvent::Changed(self.text.clone())
                         } else {
                             KeyboardEvent::Consumed
@@ -1340,12 +1461,19 @@ impl OnScreenKeyboard {
                     }
                     KeyCode::Delete => {
                         if self.delete_forward() {
+                            self.caret_blink_sec = 0.0;
                             KeyboardEvent::Changed(self.text.clone())
                         } else {
                             KeyboardEvent::Consumed
                         }
                     }
-                    KeyCode::Space => KeyboardEvent::Consumed,
+                    KeyCode::Yellow | KeyCode::FastForward => {
+                        self.activate_action(KeyCapAction::Space)
+                    }
+                    KeyCode::Blue => self.activate_action(KeyCapAction::Clear),
+                    KeyCode::Play | KeyCode::PlayPause => {
+                        self.activate_action(KeyCapAction::Submit)
+                    }
                     KeyCode::Left => {
                         let row_len = keys.iter().filter(|k| k.row == self.focused_row).count();
                         if row_len > 0 {
@@ -1384,7 +1512,7 @@ impl OnScreenKeyboard {
                 }
                 let mut chars = sanitized.chars();
                 if let (Some(ch), None) = (chars.next(), chars.next()) {
-                    if ch.is_ascii_digit() {
+                    if ch.is_ascii_digit() || ch == ' ' {
                         if self.suppress_next_text_digit.take() == Some(ch) {
                             self.digit_dedup_ttl_sec = 0.0;
                             return KeyboardEvent::Consumed;
@@ -1456,6 +1584,7 @@ impl OnScreenKeyboard {
         let pad_x = 24.0;
         let pad_y = 20.0;
 
+        let mut preview_label: Option<((f32, f32), String, TextStyle)> = None;
         if self.show_preview_bar {
             let preview_rect = UiRect::new(
                 self.bounds.x + pad_x,
@@ -1485,27 +1614,45 @@ impl OnScreenKeyboard {
             let text_y = preview_rect.y + 18.0;
             let max_text_w = (preview_rect.w - 36.0).max(60.0);
 
-            if display_str.is_empty() {
-                canvas.draw_text(
-                    (text_x, text_y),
-                    &self.hint,
-                    TextStyle::new(20.0, TvColors::TEXT_MUTED, FontWeight::Regular)
-                        .with_max_width(max_text_w),
-                );
+            let (visible_text, caret_offset) = if display_str.is_empty() {
+                (String::new(), 0.0)
             } else {
-                canvas.draw_text(
-                    (text_x, text_y),
-                    &display_str,
-                    TextStyle::new(21.0, TvColors::TEXT_PRIMARY, FontWeight::Medium)
-                        .with_max_width(max_text_w),
-                );
-            }
+                let chars: Vec<char> = display_str.chars().collect();
+                let cursor = self.cursor_chars.min(chars.len());
+                let full_w = canvas.measure_text(&display_str, 21.0, FontWeight::Medium);
+                if full_w <= max_text_w {
+                    let prefix: String = chars[..cursor].iter().collect();
+                    let w = canvas
+                        .measure_text(&prefix, 21.0, FontWeight::Medium)
+                        .min(max_text_w);
+                    (display_str, w)
+                } else {
+                    let mut start = cursor;
+                    while start > 0 {
+                        let cand: String = chars[(start - 1)..cursor].iter().collect();
+                        if canvas.measure_text(&cand, 21.0, FontWeight::Medium) > max_text_w - 8.0 {
+                            break;
+                        }
+                        start -= 1;
+                    }
+                    let mut end = cursor;
+                    while end < chars.len() {
+                        let cand: String = chars[start..=end].iter().collect();
+                        if canvas.measure_text(&cand, 21.0, FontWeight::Medium) > max_text_w {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    let prefix: String = chars[start..cursor].iter().collect();
+                    let w = canvas
+                        .measure_text(&prefix, 21.0, FontWeight::Medium)
+                        .min(max_text_w);
+                    let window: String = chars[start..end].iter().collect();
+                    (window, w)
+                }
+            };
 
             if has_focus && self.caret_blink_sec < 0.58 {
-                let prefix: String = display_str.chars().take(self.cursor_chars).collect();
-                let caret_offset = canvas
-                    .measure_text(&prefix, 21.0, FontWeight::Medium)
-                    .min(max_text_w);
                 canvas.draw_quad(
                     UiRect::new(
                         text_x + caret_offset + 1.0,
@@ -1516,11 +1663,28 @@ impl OnScreenKeyboard {
                     QuadStyle::solid(TvColors::ACCENT, 1.0),
                 );
             }
+
+            if visible_text.is_empty() {
+                preview_label = Some((
+                    (text_x, text_y),
+                    self.hint.clone(),
+                    TextStyle::new(20.0, TvColors::TEXT_MUTED, FontWeight::Regular)
+                        .with_max_width(max_text_w),
+                ));
+            } else {
+                preview_label = Some((
+                    (text_x, text_y),
+                    visible_text,
+                    TextStyle::new(21.0, TvColors::TEXT_PRIMARY, FontWeight::Medium)
+                        .with_max_width(max_text_w),
+                ));
+            }
         }
 
         let keys = self.layout_keys();
         let focus_eased = ease_out_cubic(self.focus_anim);
 
+        // Pass 1: emit all keycap SDF quads in a single batch.
         for key in &keys {
             let is_focused =
                 has_focus && key.row == self.focused_row && key.col == self.focused_col;
@@ -1539,11 +1703,6 @@ impl OnScreenKeyboard {
             } else {
                 TvColors::BG_CARD
             };
-            let fg = if is_focused {
-                TvColors::TEXT_PRIMARY.lerp(TvColors::ACCENT_CONTRAST, focus_eased)
-            } else {
-                TvColors::TEXT_PRIMARY
-            };
 
             let quad_style = if is_focused {
                 QuadStyle::solid(fill, 6.0)
@@ -1553,7 +1712,28 @@ impl OnScreenKeyboard {
                 QuadStyle::solid(fill, 6.0).with_border(1.0, TvColors::DIVIDER)
             };
             canvas.draw_quad(rect, quad_style);
+        }
 
+        // Pass 2: emit preview text and all keycap glyph-atlas labels in a single batch.
+        if let Some((pos, text, style)) = preview_label {
+            canvas.draw_text(pos, &text, style);
+        }
+
+        for key in &keys {
+            let is_focused =
+                has_focus && key.row == self.focused_row && key.col == self.focused_col;
+            let is_submit = matches!(key.action, KeyCapAction::Submit);
+            let scale = if is_focused {
+                1.0 + 0.05 * focus_eased
+            } else {
+                1.0
+            };
+            let rect = key.rect.scaled_from_center(scale);
+            let fg = if is_focused {
+                TvColors::TEXT_PRIMARY.lerp(TvColors::ACCENT_CONTRAST, focus_eased)
+            } else {
+                TvColors::TEXT_PRIMARY
+            };
             let font_size = if key.label.len() > 4 { 16.5 } else { 19.0 };
             let (cx, cy) = rect.center();
             canvas.draw_text(
@@ -1671,5 +1851,33 @@ mod tests {
         assert!(!tracker.mark_if_new("poster:1"));
         tracker.retain(|k| k != "poster:1");
         assert!(tracker.mark_if_new("poster:1"));
+    }
+
+    #[test]
+    fn symbol_layer_has_all_digits_and_keyboard_batches_quads_before_text() {
+        let mut kb = OnScreenKeyboard::new(
+            KeyboardPurpose::Search,
+            "Search",
+            UiRect::new(300.0, 260.0, 1300.0, 400.0),
+        );
+        assert_eq!(
+            click_key(&mut kb, |k| matches!(k.action, KeyCapAction::ToggleSymbols)),
+            KeyboardEvent::Consumed
+        );
+        let labels: Vec<&str> = kb.layout_keys().into_iter().map(|k| k.label).collect();
+        for d in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+            assert!(labels.contains(&d));
+        }
+
+        let mut recorder = DrawCommandList::new();
+        kb.render(&mut recorder, true);
+        let first_text = recorder
+            .commands()
+            .iter()
+            .position(|c| matches!(c, DrawCommand::Text { .. }))
+            .expect("expected text commands");
+        assert!(recorder.commands()[first_text..]
+            .iter()
+            .all(|c| matches!(c, DrawCommand::Text { .. })));
     }
 }

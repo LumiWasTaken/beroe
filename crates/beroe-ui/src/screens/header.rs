@@ -286,38 +286,48 @@ pub fn current_24h_clock_hm() -> (u8, u8) {
     local_24h_hm_at(unix_sec)
 }
 
-pub fn paint_jellyfin_brand_mark(canvas: &mut dyn ScreenCanvas, rect: UiRect) {
-    let (cx, cy) = rect.center();
-    let (w, h) = (rect.w, rect.h);
+pub const BRAND_LOGO_CACHE_KEY: &str = "__brand_logo__";
+pub const BRAND_MARK_CACHE_KEY: &str = "__beroe_brand_mark_64";
 
-    let tiers: [(f32, f32, f32, f32); 4] = [
-        (0.32, 0.28, -0.30, 0.0),
-        (0.54, 0.30, -0.12, 0.33),
-        (0.76, 0.32, 0.08, 0.66),
-        (0.94, 0.28, 0.26, 1.0),
-    ];
-    for (wf, hf, yf, t) in tiers {
-        let tw = w * wf;
-        let th = h * hf;
-        let color = TvColors::BRAND_VIOLET.lerp(TvColors::ACCENT, t);
-        canvas.draw_quad(
-            UiRect::new(cx - tw * 0.5, cy + yf * h - th * 0.5, tw, th),
-            QuadStyle::solid(color, th * 0.46),
-        );
+pub fn paint_beroe_brand_mark(canvas: &mut dyn ScreenCanvas, rect: UiRect) {
+    if canvas.draw_image(rect, BRAND_LOGO_CACHE_KEY, 0.0, 1.0) {
+        return;
     }
 
-    let cut_w = w * 0.44;
-    let cut_h = h * 0.42;
+    // Transparent-interior vector fallback for non-GL DrawCommandList tests.
+    let (cx, cy) = rect.center();
+    let (w, h) = (rect.w, rect.h);
+    let dome_w = w * 0.72;
+    let dome_h = h * 0.76;
+    let wall = (w * 0.13).max(2.4);
+    let dome_rect = UiRect::new(cx - dome_w * 0.5, cy - dome_h * 0.5, dome_w, dome_h);
     canvas.draw_quad(
-        UiRect::new(cx - cut_w * 0.5, cy - cut_h * 0.32, cut_w, cut_h),
-        QuadStyle::solid(TvColors::BG_CANVAS, cut_w * 0.38),
+        dome_rect,
+        QuadStyle::solid(UiColor::TRANSPARENT, dome_w * 0.46).with_border(wall, TvColors::ACCENT),
     );
-    let core_w = w * 0.20;
-    let core_h = h * 0.22;
+    let crown_w = dome_w * 0.74;
+    let crown_h = wall * 1.05;
     canvas.draw_quad(
-        UiRect::new(cx - core_w * 0.5, cy - core_h * 0.22, core_w, core_h),
-        QuadStyle::solid(TvColors::ACCENT, core_w * 0.45),
+        UiRect::new(cx - crown_w * 0.5, dome_rect.y, crown_w, crown_h),
+        QuadStyle::solid(TvColors::BRAND_VIOLET, crown_h * 0.5),
     );
+
+    let play_slices: [(f32, f32, f32); 3] =
+        [(-0.08, 0.30, 0.25), (0.01, 0.20, 0.55), (0.09, 0.10, 0.85)];
+    for (ox, hf, t) in play_slices {
+        let sh = h * hf;
+        let sw = (w * 0.10).max(2.0);
+        let col = TvColors::BRAND_VIOLET.lerp(TvColors::ACCENT, t);
+        canvas.draw_quad(
+            UiRect::new(cx + ox * w - sw * 0.5, cy + h * 0.03 - sh * 0.5, sw, sh),
+            QuadStyle::solid(col, sw * 0.48),
+        );
+    }
+}
+
+#[inline]
+pub fn paint_jellyfin_brand_mark(canvas: &mut dyn ScreenCanvas, rect: UiRect) {
+    paint_beroe_brand_mark(canvas, rect);
 }
 
 fn paint_back_icon(canvas: &mut dyn ScreenCanvas, center: (f32, f32), color: UiColor) {
@@ -449,7 +459,7 @@ impl TopHeaderBar {
 
     pub fn new_home() -> Self {
         Self::with_config(
-            "Jellyfin".to_string(),
+            "Beroe".to_string(),
             false,
             vec![
                 HeaderTabItem::new(HeaderTabId::Home, "Home"),
@@ -588,6 +598,12 @@ impl TopHeaderBar {
             }
         }
         actions
+    }
+
+    #[inline]
+    pub fn is_animating(&self, has_focus: bool) -> bool {
+        let target = if has_focus { 1.0 } else { 0.0 };
+        (self.focus_anim - target).abs() > 0.005
     }
 
     pub fn tick(&mut self, dt_sec: f32, has_focus: bool) {
@@ -765,6 +781,7 @@ impl TopHeaderBar {
             return;
         }
 
+        // Pass 1: coalesce all header SDF quads into one SDF batch.
         canvas.draw_gradient(
             header_rect,
             UiColor::rgba(16, 16, 16, 185),
@@ -789,23 +806,6 @@ impl TopHeaderBar {
             }
         }
 
-        let mark_rect = UiRect::new(brand_x, cy - 18.0, 36.0, 36.0);
-        paint_jellyfin_brand_mark(canvas, mark_rect);
-        let title_x = mark_rect.right() + 12.0;
-        let next_slot_left = positioned
-            .iter()
-            .find(|p| p.slot != HeaderFocusSlot::BackButton)
-            .map_or(LOGICAL_WIDTH - HEADER_SIDE_PADDING, |p| p.rect.x);
-        let available_title_w = (next_slot_left - 16.0 - title_x).min(340.0);
-        if available_title_w >= 24.0 {
-            canvas.draw_text(
-                (title_x, cy - 15.0),
-                &self.title,
-                TextStyle::new(25.0, TvColors::TEXT_PRIMARY, FontWeight::Bold)
-                    .with_max_width(available_title_w),
-            );
-        }
-
         for (idx, tab) in self.tabs.iter().enumerate() {
             let Some(pos) = positioned
                 .iter()
@@ -823,30 +823,8 @@ impl TopHeaderBar {
                         .with_border(2.0, TvColors::ACCENT.with_alpha(eased)),
                 );
             }
-
-            let text_col = if is_focused {
-                TvColors::ACCENT
-            } else if is_active {
-                TvColors::TEXT_PRIMARY
-            } else {
-                TvColors::TEXT_SECONDARY
-            };
-            let weight = if is_active || is_focused {
-                FontWeight::Bold
-            } else {
-                FontWeight::Medium
-            };
-
-            let (tcx, tcy) = pos.rect.center();
-            canvas.draw_text(
-                (tcx, tcy - 12.0),
-                &tab.label,
-                TextStyle::new(20.0, text_col, weight)
-                    .with_align(TextAlign::Center)
-                    .with_max_width((pos.rect.w - 24.0).max(48.0)),
-            );
-
             if is_active {
+                let (tcx, _) = pos.rect.center();
                 let indicator_w = (pos.rect.w - 30.0).max(28.0);
                 canvas.draw_quad(
                     UiRect::new(
@@ -860,6 +838,7 @@ impl TopHeaderBar {
             }
         }
 
+        let mut avatar_slot_rect: Option<UiRect> = None;
         for item in &positioned {
             match item.slot {
                 HeaderFocusSlot::SearchButton => {
@@ -889,29 +868,83 @@ impl TopHeaderBar {
                         QuadStyle::solid(avatar_fill, 23.0)
                             .with_border(if focused { 3.0 } else { 1.5 }, border_col),
                     );
-                    let resident = self
-                        .user_avatar_cache_key()
-                        .map(|key| canvas.draw_image(item.rect, &key, 23.0, 1.0))
-                        .unwrap_or(false);
-                    if !resident {
-                        let initial: String = self
-                            .username
-                            .chars()
-                            .next()
-                            .unwrap_or('U')
-                            .to_uppercase()
-                            .collect();
-                        let (acx, acy) = item.rect.center();
-                        canvas.draw_text(
-                            (acx, acy - 12.0),
-                            &initial,
-                            TextStyle::new(19.0, TvColors::TEXT_PRIMARY, FontWeight::Bold)
-                                .with_align(TextAlign::Center),
-                        );
-                    }
+                    avatar_slot_rect = Some(item.rect);
                 }
                 _ => {}
             }
+        }
+
+        // Pass 2: brand mark texture and optional resident user avatar texture.
+        let mark_rect = UiRect::new(brand_x, cy - 19.0, 38.0, 38.0);
+        paint_beroe_brand_mark(canvas, mark_rect);
+
+        let avatar_resident = match (avatar_slot_rect, self.user_avatar_cache_key()) {
+            (Some(rect), Some(key)) => canvas.draw_image(rect, &key, 23.0, 1.0),
+            _ => false,
+        };
+
+        // Pass 3: coalesce all header text into one glyph-atlas batch.
+        let title_x = mark_rect.right() + 12.0;
+        let next_slot_left = positioned
+            .iter()
+            .find(|p| p.slot != HeaderFocusSlot::BackButton)
+            .map_or(LOGICAL_WIDTH - HEADER_SIDE_PADDING, |p| p.rect.x);
+        let available_title_w = (next_slot_left - 16.0 - title_x).min(340.0);
+        if available_title_w >= 24.0 {
+            canvas.draw_text(
+                (title_x, cy - 15.0),
+                &self.title,
+                TextStyle::new(25.0, TvColors::TEXT_PRIMARY, FontWeight::Bold)
+                    .with_max_width(available_title_w),
+            );
+        }
+
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            let Some(pos) = positioned
+                .iter()
+                .find(|p| p.slot == HeaderFocusSlot::Tab(idx))
+            else {
+                continue;
+            };
+            let is_active = tab.id == self.active_tab;
+            let is_focused = has_focus && self.focused_slot == HeaderFocusSlot::Tab(idx);
+            let text_col = if is_focused {
+                TvColors::ACCENT
+            } else if is_active {
+                TvColors::TEXT_PRIMARY
+            } else {
+                TvColors::TEXT_SECONDARY
+            };
+            let weight = if is_active || is_focused {
+                FontWeight::Bold
+            } else {
+                FontWeight::Medium
+            };
+            let (tcx, tcy) = pos.rect.center();
+            canvas.draw_text(
+                (tcx, tcy - 12.0),
+                &tab.label,
+                TextStyle::new(20.0, text_col, weight)
+                    .with_align(TextAlign::Center)
+                    .with_max_width((pos.rect.w - 24.0).max(48.0)),
+            );
+        }
+
+        if let (Some(rect), false) = (avatar_slot_rect, avatar_resident) {
+            let initial: String = self
+                .username
+                .chars()
+                .next()
+                .unwrap_or('U')
+                .to_uppercase()
+                .collect();
+            let (acx, acy) = rect.center();
+            canvas.draw_text(
+                (acx, acy - 12.0),
+                &initial,
+                TextStyle::new(19.0, TvColors::TEXT_PRIMARY, FontWeight::Bold)
+                    .with_align(TextAlign::Center),
+            );
         }
 
         let clock_str = self.formatted_clock();
@@ -1001,5 +1034,25 @@ mod tests {
         let (wh, wm) = local_24h_hm_at(1_704_067_200);
         let (sh, sm) = local_24h_hm_at(1_719_792_000);
         assert!(wh < 24 && wm < 60 && sh < 24 && sm < 60);
+    }
+
+    #[test]
+    fn brand_mark_avoids_opaque_canvas_cutout_and_home_title_is_beroe() {
+        let mut header = TopHeaderBar::new_home();
+        assert_eq!(header.title(), "Beroe");
+        assert!(header.is_animating(false));
+        header.tick(0.25, false);
+        assert!(!header.is_animating(false));
+
+        let mut canvas = DrawCommandList::new();
+        paint_beroe_brand_mark(&mut canvas, UiRect::new(64.0, 29.0, 38.0, 38.0));
+        assert!(canvas.commands().iter().any(|c| matches!(
+            c,
+            DrawCommand::Image { cache_key, .. } if cache_key == BRAND_LOGO_CACHE_KEY
+        )));
+        assert!(!canvas.commands().iter().any(|c| matches!(
+            c,
+            DrawCommand::Quad { style, .. } if style.fill == TvColors::BG_CANVAS
+        )));
     }
 }

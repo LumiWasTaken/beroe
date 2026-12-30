@@ -517,7 +517,10 @@ fn player_route_stops_on_exit_and_propagates_eos_or_errors() {
 
 #[test]
 fn playback_trim_re_requests_textures_and_caps_route_stack() {
-    let mut app = headless_app(UserSettings::default_tv());
+    let mut app = headless_app(UserSettings {
+        enable_backdrops: true,
+        ..UserSettings::default_tv()
+    });
     app.set_session(Some(sample_session()));
 
     let mut m = sample_movie("mov-art", "Dune");

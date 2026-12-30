@@ -182,6 +182,10 @@ enum WorkerOutput {
         plan: Box<PlaybackPlan>,
         external_subtitles: Option<SubtitleTrackData>,
     },
+    AutoplayExhausted {
+        request_id: Option<u64>,
+        finished_item_id: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -329,6 +333,7 @@ impl CoreRuntime {
             })
             .flatten();
 
+        let prefer_rgb565 = config.shrink_cache_during_playback;
         let worker_count = config.image_workers.max(1);
         let mut image_handles = Vec::with_capacity(worker_count);
         for idx in 0..worker_count {
@@ -340,7 +345,7 @@ impl CoreRuntime {
             image_handles.push(
                 thread::Builder::new()
                     .name(format!("beroe-img-{idx}"))
-                    .spawn(move || run_image_worker(q, c, tx))
+                    .spawn(move || run_image_worker(q, c, tx, prefer_rgb565))
                     .expect("spawn image worker"),
             );
         }
@@ -517,11 +522,36 @@ impl CoreRuntime {
                         PlaybackReportEvent::TimeUpdate,
                     );
                     self.send_ctrl(ControlCommand::ReportPlaying(r));
-                    self.active_plan = Some((*plan).clone());
+                    if let Some(prev) = self.active_plan.replace((*plan).clone()) {
+                        if prev.play_session_id != plan.play_session_id
+                            && prev.requires_active_encoding_cleanup()
+                        {
+                            self.send_ctrl(ControlCommand::StopSession {
+                                plan: Box::new(prev),
+                                position_ms: self.last_position_ms,
+                                failed: false,
+                            });
+                        }
+                    }
                     events.push(CoreEvent::PlaybackPlanReady {
                         plan,
                         external_subtitles,
                     });
+                }
+                WorkerOutput::AutoplayExhausted {
+                    request_id,
+                    finished_item_id,
+                } => {
+                    if request_id.is_some() && self.pending_playback_req == request_id {
+                        self.pending_playback_req = None;
+                    }
+                    if !finished_item_id.is_empty() {
+                        events.push(CoreEvent::ItemUserDataUpdated {
+                            item_id: finished_item_id,
+                            played: Some(true),
+                            favorite: None,
+                        });
+                    }
                 }
             }
         }
@@ -631,7 +661,7 @@ impl CoreRuntime {
         let _ = player.stop();
         self.last_heartbeat_at = None;
         if let Some(plan) = self.active_plan.take() {
-            let position_ms = pos_override.filter(|&p| p > 0).unwrap_or(fallback_pos);
+            let position_ms = pos_override.unwrap_or(fallback_pos);
             self.send_ctrl(ControlCommand::StopSession {
                 plan: Box::new(plan),
                 position_ms,
@@ -1043,6 +1073,7 @@ fn run_image_worker(
     queue: Arc<ImageWorkQueue>,
     client: Arc<JellyfinClient>,
     output_tx: Sender<WorkerOutput>,
+    prefer_rgb565: bool,
 ) {
     while let Some(job) = queue.pop() {
         let quality = if job.image_type == ImageType::Backdrop {
@@ -1066,7 +1097,14 @@ fn run_image_worker(
             let req = client.artwork_request(&job.item_id, job.image_type, &params);
             client.fetch_artwork(&job.cache_key, &req).ok()
         };
-        if let Some(bitmap) = decoded {
+        if let Some(mut bitmap) = decoded {
+            if prefer_rgb565
+                && bitmap.format == beroe_models::DecodedImageFormat::Rgba8
+                && bitmap.pixels.chunks_exact(4).all(|px| px[3] == 255)
+            {
+                bitmap.pixels = crate::cache::rgba8_to_rgb565(&bitmap.pixels);
+                bitmap.format = beroe_models::DecodedImageFormat::Rgb565;
+            }
             let _ = output_tx.send(WorkerOutput::Event(CoreEvent::ImageDecoded { bitmap }));
         }
     }
@@ -1578,8 +1616,12 @@ impl ControlWorker {
                         {
                             self.emit_event(CoreEvent::SearchResultsLoaded { query, results });
                         }
-                        Ok(_) => {}
-                        Err(err) => self.emit_error("search", err),
+                        Err(err)
+                            if self.search_generation.load(Ordering::Acquire) == generation =>
+                        {
+                            self.emit_error("search", err);
+                        }
+                        Ok(_) | Err(_) => {}
                     }
                 }
                 ControlCommand::StartPlayback {
@@ -1636,6 +1678,7 @@ impl ControlWorker {
                     position_ms,
                     autoplay_request_id,
                 } => {
+                    let finished_item_id = plan.item_id.clone();
                     let _ = self.client.playback().stop_playback_session_with_status(
                         &plan,
                         position_ms,
@@ -1644,8 +1687,20 @@ impl ControlWorker {
                     if let Some((req_id, next_ep)) = autoplay_request_id
                         .and_then(|id| self.resolve_next_episode(&plan).map(|ep| (id, ep)))
                     {
+                        if !finished_item_id.is_empty() {
+                            self.emit_event(CoreEvent::ItemUserDataUpdated {
+                                item_id: finished_item_id,
+                                played: Some(true),
+                                favorite: None,
+                            });
+                        }
                         let req = PlaybackRequest::from_item(&next_ep).with_start_position_ms(0);
                         self.negotiate_and_emit(req_id, req, Some(next_ep), false);
+                    } else {
+                        let _ = self.output_tx.send(WorkerOutput::AutoplayExhausted {
+                            request_id: autoplay_request_id,
+                            finished_item_id,
+                        });
                     }
                 }
                 ControlCommand::Shutdown => break,

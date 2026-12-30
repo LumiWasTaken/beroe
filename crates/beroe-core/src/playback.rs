@@ -1113,17 +1113,24 @@ impl PlaybackApi {
 
         let (play_method, transport, stream_url) =
             if ms.supports_direct_play && !force_video_transcode {
-                (
-                    PlayMethod::DirectPlay,
-                    MediaTransportProtocol::HttpProgressive,
-                    self.build_direct_play_url(
-                        item_id,
-                        &ms,
-                        play_session_id,
-                        &device_id,
-                        token.as_deref(),
-                    )?,
-                )
+                let dp_url = self.build_direct_play_url(
+                    item_id,
+                    &ms,
+                    play_session_id,
+                    &device_id,
+                    token.as_deref(),
+                )?;
+                let dp_proto = if dp_url
+                    .split('?')
+                    .next()
+                    .unwrap_or(&dp_url)
+                    .ends_with(".m3u8")
+                {
+                    MediaTransportProtocol::Fmp4Hls
+                } else {
+                    MediaTransportProtocol::HttpProgressive
+                };
+                (PlayMethod::DirectPlay, dp_proto, dp_url)
             } else if let Some(rel) = ms
                 .transcoding_url
                 .as_deref()

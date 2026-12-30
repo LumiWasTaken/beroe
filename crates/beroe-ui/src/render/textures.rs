@@ -65,6 +65,7 @@ pub struct TextureCache {
     max_vram_bytes: usize,
     used_vram_bytes: usize,
     max_uploads_per_frame: usize,
+    scrolling: bool,
     fade_duration_secs: f32,
     access_clock: u64,
     entries: HashMap<String, ResidentTexture>,
@@ -88,6 +89,7 @@ impl TextureCache {
             max_vram_bytes: max_vram_bytes.max(64 * 1024),
             used_vram_bytes: 0,
             max_uploads_per_frame: MAX_TEXTURE_UPLOADS_PER_FRAME,
+            scrolling: false,
             fade_duration_secs: POSTER_FADE_IN_DURATION_SECS,
             access_clock: 1,
             entries: HashMap::with_capacity(64),
@@ -112,7 +114,16 @@ impl TextureCache {
     }
 
     pub fn set_max_uploads_per_frame(&mut self, limit: usize) {
-        self.max_uploads_per_frame = limit.clamp(1, MAX_TEXTURE_UPLOADS_PER_FRAME);
+        self.max_uploads_per_frame = limit.min(MAX_TEXTURE_UPLOADS_PER_FRAME);
+    }
+
+    pub fn set_scrolling(&mut self, scrolling: bool) {
+        self.scrolling = scrolling;
+    }
+
+    #[inline]
+    pub const fn is_scrolling(&self) -> bool {
+        self.scrolling
     }
 
     pub fn set_fade_duration_secs(&mut self, secs: f32) {
@@ -246,6 +257,20 @@ impl TextureCache {
     }
 
     pub fn process_frame(&mut self, gl: &GlApi, dt_secs: f32) -> usize {
+        let budget = if self.scrolling {
+            0
+        } else {
+            self.max_uploads_per_frame
+        };
+        self.process_frame_with_budget(gl, dt_secs, budget)
+    }
+
+    pub fn process_frame_with_budget(
+        &mut self,
+        gl: &GlApi,
+        dt_secs: f32,
+        upload_budget: usize,
+    ) -> usize {
         let dt = dt_secs.max(0.0);
         if dt > 0.0 {
             for entry in self.entries.values_mut() {
@@ -255,8 +280,9 @@ impl TextureCache {
             }
         }
 
+        let budget = upload_budget.min(MAX_TEXTURE_UPLOADS_PER_FRAME);
         let mut uploaded_this_frame = 0;
-        while uploaded_this_frame < self.max_uploads_per_frame && !self.pending_queue.is_empty() {
+        while uploaded_this_frame < budget && !self.pending_queue.is_empty() {
             let Some((best_idx, _)) = self
                 .pending_queue
                 .iter()
@@ -512,5 +538,36 @@ mod tests {
         assert_eq!(cache.resident_count(), 0);
         assert_eq!(cache.used_vram_bytes(), 0);
         assert!(state.lock().unwrap().live_textures.is_empty());
+    }
+
+    #[test]
+    fn zero_upload_budget_defers_uploads_while_advancing_resident_fades() {
+        let (gl, state) = GlApi::headless_mock(GlFlavor::Gles2);
+        let mut cache = TextureCache::new_tv_default();
+        cache.set_max_uploads_per_frame(1);
+        assert_eq!(cache.max_uploads_per_frame(), 1);
+
+        assert!(cache.enqueue_decoded(make_bitmap("p-0", 64, 96, DecodedImageFormat::Rgb565)));
+        assert!(cache.enqueue_decoded(make_bitmap("p-1", 64, 96, DecodedImageFormat::Rgb565)));
+
+        assert_eq!(cache.process_frame(&gl, 0.016), 1);
+        assert_eq!(cache.resident_count(), 1);
+        assert_eq!(cache.pending_upload_count(), 1);
+        assert!(cache.peek("p-1").unwrap().alpha < 0.01);
+
+        assert_eq!(cache.process_frame_with_budget(&gl, 0.25, 0), 0);
+        assert_eq!(cache.resident_count(), 1);
+        assert_eq!(cache.pending_upload_count(), 1);
+        assert_eq!(state.lock().unwrap().tex_image_uploads, 1);
+        assert!((cache.peek("p-1").unwrap().alpha - 1.0).abs() < 1e-5);
+        assert!(cache.needs_redraw());
+
+        cache.set_max_uploads_per_frame(0);
+        assert_eq!(cache.process_frame(&gl, 0.016), 0);
+
+        assert_eq!(cache.process_frame_with_budget(&gl, 0.016, 1), 1);
+        assert_eq!(cache.resident_count(), 2);
+        assert_eq!(cache.pending_upload_count(), 0);
+        cache.clear(&gl);
     }
 }

@@ -11,7 +11,7 @@
   "splashBackground": "splash.png",
   "bgColor": "#101010",
   "iconColor": "#00a4dc",
-  "resolution": "1920x1080",
+  "resolution": "1280x720",
   "transparent": true,
   "nativeLifeCycleInterfaceVersion": 2,
   "handlesRelaunch": true,

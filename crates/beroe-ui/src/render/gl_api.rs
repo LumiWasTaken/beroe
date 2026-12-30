@@ -124,6 +124,7 @@ pub struct HeadlessGlState {
     pub next_id: u32,
     pub clear_color: [f32; 4],
     pub color_mask: [bool; 4],
+    pub blend_enabled: bool,
     pub scissor_enabled: bool,
     pub scissor_box: [i32; 4],
     pub viewport: [i32; 4],
@@ -140,6 +141,7 @@ pub struct HeadlessGlState {
     pub tex_image_uploads: usize,
     pub tex_sub_image_uploads: usize,
     pub draw_elements_calls: usize,
+    pub opaque_draw_calls: usize,
     pub indices_drawn: usize,
     pub compiled_shaders: Vec<String>,
     pub max_texture_size: i32,
@@ -482,9 +484,9 @@ impl GlApi {
         self.disable(GL_SCISSOR_TEST);
         self.color_mask(true, true, true, true);
         self.enable(GL_BLEND);
-        // Separate alpha blend preserves backbuffer alpha over Wayland punch-through planes.
+        // Premultiplied alpha blend preserves backbuffer alpha over Wayland punch-through planes.
         self.blend_func_separate(
-            GL_SRC_ALPHA,
+            GL_ONE,
             GL_ONE_MINUS_SRC_ALPHA,
             GL_ONE,
             GL_ONE_MINUS_SRC_ALPHA,
@@ -530,8 +532,11 @@ impl GlApi {
         match &self.backend {
             Backend::Native(gl) => unsafe { (gl.Enable)(cap) },
             Backend::Headless(state) => {
+                let mut st = state.lock().unwrap();
                 if cap == GL_SCISSOR_TEST {
-                    state.lock().unwrap().scissor_enabled = true;
+                    st.scissor_enabled = true;
+                } else if cap == GL_BLEND {
+                    st.blend_enabled = true;
                 }
             }
         }
@@ -541,8 +546,11 @@ impl GlApi {
         match &self.backend {
             Backend::Native(gl) => unsafe { (gl.Disable)(cap) },
             Backend::Headless(state) => {
+                let mut st = state.lock().unwrap();
                 if cap == GL_SCISSOR_TEST {
-                    state.lock().unwrap().scissor_enabled = false;
+                    st.scissor_enabled = false;
+                } else if cap == GL_BLEND {
+                    st.blend_enabled = false;
                 }
             }
         }
@@ -700,7 +708,15 @@ impl GlApi {
 
         match &self.backend {
             Backend::Native(gl) => {
-                self.pixel_store_unpack_alignment(1);
+                let row_bytes = (width as usize) * bpp;
+                let align = if row_bytes % 4 == 0 {
+                    4
+                } else if row_bytes % 2 == 0 {
+                    2
+                } else {
+                    1
+                };
+                self.pixel_store_unpack_alignment(align);
                 let ptr = pixels.map_or(std::ptr::null(), |b| b.as_ptr() as *const c_void);
                 // Drain stale GL errors beforehand so GL_OUT_OF_MEMORY from glTexImage2D is isolated.
                 unsafe {
@@ -782,7 +798,15 @@ impl GlApi {
 
         match &self.backend {
             Backend::Native(gl) => {
-                self.pixel_store_unpack_alignment(1);
+                let row_bytes = (width as usize) * bpp;
+                let align = if row_bytes % 4 == 0 {
+                    4
+                } else if row_bytes % 2 == 0 {
+                    2
+                } else {
+                    1
+                };
+                self.pixel_store_unpack_alignment(align);
                 unsafe {
                     (gl.TexSubImage2D)(
                         GL_TEXTURE_2D,
@@ -854,6 +878,12 @@ impl GlApi {
                     st.bound_element_array_buffer = buffer;
                 }
             }
+        }
+    }
+
+    pub fn buffer_alloc_bytes(&self, target: GLenum, byte_len: usize, usage: GLenum) {
+        if let Backend::Native(gl) = &self.backend {
+            unsafe { (gl.BufferData)(target, byte_len as GLsizeiptr, std::ptr::null(), usage) };
         }
     }
 
@@ -1155,7 +1185,13 @@ impl GlApi {
         }
     }
 
-    pub fn vertex_attrib_f32(
+    pub fn enable_vertex_attrib(&self, index: GLuint) {
+        if let Backend::Native(gl) = &self.backend {
+            unsafe { (gl.EnableVertexAttribArray)(index) };
+        }
+    }
+
+    pub fn vertex_attrib_pointer_f32(
         &self,
         index: GLuint,
         components: i32,
@@ -1168,7 +1204,6 @@ impl GlApi {
             let byte_offset = offset_floats * std::mem::size_of::<f32>();
             // With GL_ARRAY_BUFFER bound, pointer is an integer byte offset into the VBO.
             unsafe {
-                (gl.EnableVertexAttribArray)(index);
                 (gl.VertexAttribPointer)(
                     index,
                     components,
@@ -1179,6 +1214,17 @@ impl GlApi {
                 );
             }
         }
+    }
+
+    pub fn vertex_attrib_f32(
+        &self,
+        index: GLuint,
+        components: i32,
+        stride_floats: usize,
+        offset_floats: usize,
+    ) {
+        self.enable_vertex_attrib(index);
+        self.vertex_attrib_pointer_f32(index, components, stride_floats, offset_floats);
     }
 
     pub fn disable_vertex_attrib(&self, index: GLuint) {
@@ -1203,6 +1249,9 @@ impl GlApi {
             Backend::Headless(state) => {
                 let mut st = state.lock().unwrap();
                 st.draw_elements_calls += 1;
+                if !st.blend_enabled {
+                    st.opaque_draw_calls += 1;
+                }
                 st.indices_drawn += index_count;
             }
         }

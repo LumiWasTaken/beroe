@@ -8,9 +8,10 @@ use beroe_models::{
 
 use super::header::{HeaderEvent, HeaderTabId, TopHeaderBar, HEADER_HEIGHT, HEADER_SIDE_PADDING};
 use super::keyboard::{
-    compute_safe_zone_scroll_x, ease_out_cubic, exp_smooth, paint_media_card, step_focus_progress,
-    FontWeight, MediaCardSpec, QuadStyle, RequestedImageTracker, ScreenCanvas, TextAlign,
-    TextStyle, TvColors, UiColor, UiRect, LOGICAL_HEIGHT, LOGICAL_WIDTH,
+    compute_safe_zone_scroll_x, ease_out_cubic, exp_smooth, paint_media_card_labels_with_residency,
+    paint_media_card_pass, paint_media_card_poster, step_focus_progress, CardPass, FontWeight,
+    MediaCardSpec, QuadStyle, RequestedImageTracker, ScreenCanvas, TextAlign, TextStyle, TvColors,
+    UiColor, UiRect, LOGICAL_HEIGHT, LOGICAL_WIDTH,
 };
 
 pub const THUMB_CARD_WIDTH: f32 = 451.0;
@@ -126,6 +127,7 @@ impl HomeShelf {
 pub struct HomeScreen {
     header: TopHeaderBar,
     focus_in_header: bool,
+    header_focus_anim: f32,
     feed: HomeFeed,
     favorites: SearchResults,
     favorites_loaded: bool,
@@ -158,6 +160,7 @@ impl HomeScreen {
         Self {
             header: TopHeaderBar::new_home(),
             focus_in_header: false,
+            header_focus_anim: 0.0,
             feed: HomeFeed::default(),
             favorites: SearchResults::default(),
             favorites_loaded: false,
@@ -229,6 +232,7 @@ impl HomeScreen {
             self.rebuild_shelves();
         }
         self.focus_in_header = snapshot.in_header;
+        self.header_focus_anim = if snapshot.in_header { 1.0 } else { 0.0 };
         if !self.shelves.is_empty() {
             self.focused_shelf = snapshot.shelf_index.min(self.shelves.len() - 1);
         }
@@ -258,6 +262,36 @@ impl HomeScreen {
         } else {
             Some((self.focused_shelf, shelf.focused_col))
         }
+    }
+
+    pub fn is_scrolling(&self) -> bool {
+        (self.scroll_y - self.target_scroll_y).abs() > 0.2
+            || self
+                .shelves
+                .iter()
+                .any(|s| (s.scroll_x - s.target_scroll_x).abs() > 0.2)
+    }
+
+    pub fn is_animating(&self) -> bool {
+        let header_tgt = if self.focus_in_header { 1.0 } else { 0.0 };
+        self.is_scrolling()
+            || (self.header_focus_anim - header_tgt).abs() > 0.005
+            || self.pending_backdrop.is_some()
+            || self.backdrop_fade < 1.0
+            || self.shelves.iter().enumerate().any(|(si, s)| {
+                let sf = !self.focus_in_header && si == self.focused_shelf;
+                if sf && s.card_focus_progress.len() <= s.focused_col && !s.entries.is_empty() {
+                    return true;
+                }
+                s.card_focus_progress.iter().enumerate().any(|(ci, &p)| {
+                    let tgt = if sf && ci == s.focused_col { 1.0 } else { 0.0 };
+                    (p - tgt).abs() > 0.005
+                })
+            })
+    }
+
+    pub fn has_visual_activity(&self) -> bool {
+        self.is_animating()
     }
 
     pub fn apply_event(&mut self, event: &CoreEvent) -> Vec<AppAction> {
@@ -569,40 +603,45 @@ impl HomeScreen {
             }
             ShelfEntry::Media(item) => match aspect {
                 CardAspect::Thumb16x9 => {
-                    let (id, img_type, tag) = item.best_landscape_source()?;
+                    let (id, img_type, tag) = item.best_prefer_thumb_source()?;
                     if tag.is_empty() {
                         return None;
                     }
                     let key = format!("item:{id}:{}:{tag}:w480", img_type.as_path_segment());
                     Some((key, id.to_string(), img_type, tag.to_string(), 480))
                 }
-                CardAspect::Poster2x3 | CardAspect::Square1x1 => {
-                    if let Some(tag) = item.primary_image_tag.as_deref().filter(|t| !t.is_empty()) {
-                        let key = format!("item:{}:Primary:{tag}:w360", item.id);
-                        return Some((
-                            key,
-                            item.id.clone(),
-                            ImageType::Primary,
-                            tag.to_string(),
-                            360,
-                        ));
-                    }
-                    if let (Some(sid), Some(stag)) = (
-                        item.series_id.as_deref(),
-                        item.series_primary_image_tag
-                            .as_deref()
-                            .filter(|t| !t.is_empty()),
-                    ) {
-                        let key = format!("item:{sid}:Primary:{stag}:w360");
-                        return Some((
-                            key,
-                            sid.to_string(),
-                            ImageType::Primary,
-                            stag.to_string(),
-                            360,
-                        ));
-                    }
-                    None
+                CardAspect::Poster2x3 => {
+                    let (id, img_type, tag) = item.best_poster_source()?;
+                    let key = format!("item:{id}:{}:{tag}:w360", img_type.as_path_segment());
+                    Some((key, id.to_string(), img_type, tag.to_string(), 360))
+                }
+                CardAspect::Square1x1 => {
+                    let resolved = item
+                        .primary_image_tag
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty())
+                        .and_then(|t| {
+                            (!item.id.trim().is_empty()).then_some((
+                                item.id.as_str(),
+                                ImageType::Primary,
+                                t,
+                            ))
+                        })
+                        .or_else(|| {
+                            item.album_id
+                                .as_deref()
+                                .filter(|id| !id.trim().is_empty())
+                                .zip(
+                                    item.album_primary_image_tag
+                                        .as_deref()
+                                        .filter(|t| !t.trim().is_empty()),
+                                )
+                                .map(|(id, t)| (id, ImageType::Primary, t))
+                        })
+                        .or_else(|| item.best_poster_source())?;
+                    let (id, img_type, tag) = resolved;
+                    let key = format!("item:{id}:{}:{tag}:w360", img_type.as_path_segment());
+                    Some((key, id.to_string(), img_type, tag.to_string(), 360))
                 }
             },
         }
@@ -610,7 +649,7 @@ impl HomeScreen {
 
     fn collect_visible_image_requests(&mut self) -> Vec<AppAction> {
         let mut actions = self.header.take_pending_image_requests();
-        let max_new_per_pass = 8usize;
+        let max_new_per_pass = 24usize;
 
         if self.enable_backdrops {
             if let Some((ref key, ref item_id, ref tag)) = self.active_backdrop_source {
@@ -627,32 +666,47 @@ impl HomeScreen {
             }
         }
 
-        for (s_idx, shelf) in self.shelves.iter().enumerate() {
-            let top = self.shelf_top_y(s_idx) - self.target_scroll_y;
-            let bottom = top + shelf.total_row_height();
-            if bottom < -180.0 || top > LOGICAL_HEIGHT + 240.0 {
-                continue;
-            }
-            let (card_w, _) = shelf.card_dimensions();
-            for (c_idx, entry) in shelf.entries.iter().enumerate() {
-                let left = shelf.card_x(c_idx) - shelf.target_scroll_x;
-                if left + card_w < -200.0 || left > LOGICAL_WIDTH + 600.0 {
+        let min_sy = self.scroll_y.min(self.target_scroll_y);
+        let max_sy = self.scroll_y.max(self.target_scroll_y);
+
+        // Pass 0 queues strictly onscreen cards across all visible shelves before overscan preload.
+        for preload in [false, true] {
+            let (pad_top, pad_bot, pad_left, pad_right) = if preload {
+                (180.0, 240.0, 200.0, 600.0)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            for (s_idx, shelf) in self.shelves.iter().enumerate() {
+                let abs_top = self.shelf_top_y(s_idx);
+                let abs_bot = abs_top + shelf.total_row_height();
+                if abs_bot < min_sy - pad_top || abs_top > max_sy + LOGICAL_HEIGHT + pad_bot {
                     continue;
                 }
-                if let Some((cache_key, item_id, image_type, tag, max_width)) =
-                    Self::entry_card_artwork(entry, shelf.aspect)
-                {
-                    if self.requested_images.mark_if_new(&cache_key) {
-                        actions.push(AppAction::RequestImage {
-                            cache_key,
-                            item_id,
-                            image_type,
-                            tag: Some(tag),
-                            max_width,
-                            max_height: None,
-                        });
-                        if actions.len() >= max_new_per_pass {
-                            return actions;
+                let min_sx = shelf.scroll_x.min(shelf.target_scroll_x);
+                let max_sx = shelf.scroll_x.max(shelf.target_scroll_x);
+                let (card_w, _) = shelf.card_dimensions();
+                for (c_idx, entry) in shelf.entries.iter().enumerate() {
+                    let abs_left = shelf.card_x(c_idx);
+                    if abs_left + card_w < min_sx - pad_left
+                        || abs_left > max_sx + LOGICAL_WIDTH + pad_right
+                    {
+                        continue;
+                    }
+                    if let Some((cache_key, item_id, image_type, tag, max_width)) =
+                        Self::entry_card_artwork(entry, shelf.aspect)
+                    {
+                        if self.requested_images.mark_if_new(&cache_key) {
+                            actions.push(AppAction::RequestImage {
+                                cache_key,
+                                item_id,
+                                image_type,
+                                tag: Some(tag),
+                                max_width,
+                                max_height: None,
+                            });
+                            if actions.len() >= max_new_per_pass {
+                                return actions;
+                            }
                         }
                     }
                 }
@@ -668,6 +722,8 @@ impl HomeScreen {
         }
 
         self.header.tick(dt_sec, self.focus_in_header);
+        self.header_focus_anim =
+            step_focus_progress(self.header_focus_anim, self.focus_in_header, dt_sec);
         self.scroll_y = exp_smooth(self.scroll_y, self.target_scroll_y, 16.0, dt_sec);
 
         for (s_idx, shelf) in self.shelves.iter_mut().enumerate() {
@@ -809,6 +865,7 @@ impl HomeScreen {
                     self.focus_in_header = false;
                     self.sync_vertical_scroll();
                     self.queue_backdrop_for_focused_card();
+                    res.actions.extend(self.collect_visible_image_requests());
                 } else {
                     res.signal = Some(HomeNavSignal::RequestExitPrompt);
                 }
@@ -852,6 +909,7 @@ impl HomeScreen {
                     self.focus_in_header = false;
                     self.sync_vertical_scroll();
                     self.queue_backdrop_for_focused_card();
+                    res.actions.extend(self.collect_visible_image_requests());
                 }
             }
         }
@@ -881,6 +939,7 @@ impl HomeScreen {
             InputEvent::PointerMove { x, y, .. } => {
                 if self.header.hit_test(*x, *y, header_y).is_some() {
                     self.focus_in_header = true;
+                    self.header_focus_anim = 0.35;
                     let _ = self.header.handle_input(event, header_y);
                     return HomeInputResult::default();
                 }
@@ -950,6 +1009,15 @@ impl HomeScreen {
         if self.focus_in_header {
             let outcome = self.header.handle_input(event, header_y);
             if outcome != HeaderEvent::Ignored {
+                if matches!(
+                    event,
+                    InputEvent::KeyDown {
+                        key: KeyCode::Left | KeyCode::Right,
+                        ..
+                    }
+                ) {
+                    self.header_focus_anim = 0.35;
+                }
                 return self.handle_header_outcome(outcome);
             }
         }
@@ -966,21 +1034,25 @@ impl HomeScreen {
                     self.focused_shelf = 0;
                     self.target_scroll_y = 0.0;
                     self.rebuild_shelves();
+                    result.actions.extend(self.collect_visible_image_requests());
                 }
                 KeyCode::Back => {
                     if self.focus_in_header && !self.shelves.is_empty() {
                         self.focus_in_header = false;
                         self.sync_vertical_scroll();
                         self.queue_backdrop_for_focused_card();
+                        result.actions.extend(self.collect_visible_image_requests());
                     } else if self.header.active_tab() != &HeaderTabId::Home {
                         self.header.set_active_tab(HeaderTabId::Home);
                         self.rebuild_shelves();
+                        result.actions.extend(self.collect_visible_image_requests());
                     } else if self.focused_shelf > 0 {
                         self.focused_shelf = 0;
                         self.shelves[0].focused_col = 0;
                         self.shelves[0].sync_horizontal_safe_zone();
                         self.sync_vertical_scroll();
                         self.queue_backdrop_for_focused_card();
+                        result.actions.extend(self.collect_visible_image_requests());
                     } else {
                         result.signal = Some(HomeNavSignal::RequestExitPrompt);
                     }
@@ -1073,13 +1145,38 @@ impl HomeScreen {
     fn secondary_label_for_item(shelf_id: &str, item: &MediaItem) -> Option<String> {
         if item.kind == MediaItemKind::Episode {
             let ep_code = item.episode_code();
-            return match (ep_code, item.name.as_str()) {
-                (Some(code), name) if !name.is_empty() && shelf_id != "home:latest" => {
+            let ep_title = item.name.trim();
+            let has_series = item
+                .series_name
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let is_latest = shelf_id.starts_with("home:latest");
+            return match (ep_code, ep_title) {
+                (Some(code), name) if !name.is_empty() && !is_latest => {
                     Some(format!("{code} - {name}"))
                 }
                 (Some(code), _) => Some(code),
+                (None, name) if has_series && !name.is_empty() => Some(name.to_string()),
                 _ => item.production_year.map(|y| y.to_string()),
             };
+        }
+        if item.kind == MediaItemKind::Season
+            && item
+                .series_name
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && !item.name.trim().is_empty()
+        {
+            return Some(item.name.clone());
+        }
+        if item.kind == MediaItemKind::Series {
+            if let Some(y) = item.production_year {
+                return if item.status.as_deref() == Some("Continuing") {
+                    Some(format!("{y} - Present"))
+                } else {
+                    Some(y.to_string())
+                };
+            }
         }
         match (item.production_year, item.formatted_runtime()) {
             (Some(y), Some(rt)) if shelf_id == "home:resume" => Some(format!("{y}  {rt}")),
@@ -1090,8 +1187,8 @@ impl HomeScreen {
     }
 
     fn primary_label_for_item(item: &MediaItem) -> &str {
-        if item.kind == MediaItemKind::Episode {
-            if let Some(series) = item.series_name.as_deref().filter(|s| !s.is_empty()) {
+        if matches!(item.kind, MediaItemKind::Episode | MediaItemKind::Season) {
+            if let Some(series) = item.series_name.as_deref().filter(|s| !s.trim().is_empty()) {
                 return series;
             }
         }
@@ -1103,22 +1200,38 @@ impl HomeScreen {
         canvas.draw_quad(full_screen, QuadStyle::solid(TvColors::BG_CANVAS, 0.0));
 
         if self.enable_backdrops {
+            let scrim_keep = 1.0 - f32::from(TvColors::BACKDROP_SCRIM.a) / 255.0;
             let mut any_drawn = false;
-            if let Some(prev) = &self.prev_backdrop_key {
-                any_drawn |= canvas.draw_image(full_screen, prev, 0.0, 1.0 - self.backdrop_fade);
-            }
-            if let Some(curr) = &self.active_backdrop_key {
-                let eased_fade = ease_out_cubic(self.backdrop_fade);
-                any_drawn |= canvas.draw_image(full_screen, curr, 0.0, eased_fade);
+            if self.prev_backdrop_key.is_none() && self.backdrop_fade >= 0.999 {
+                if let Some(curr) = &self.active_backdrop_key {
+                    any_drawn |= canvas.draw_image_tinted(
+                        full_screen,
+                        curr,
+                        0.0,
+                        UiColor::rgba(38, 38, 38, 255),
+                    );
+                }
+            } else {
+                if let Some(prev) = &self.prev_backdrop_key {
+                    any_drawn |= canvas.draw_image(
+                        full_screen,
+                        prev,
+                        0.0,
+                        (1.0 - self.backdrop_fade) * scrim_keep,
+                    );
+                }
+                if let Some(curr) = &self.active_backdrop_key {
+                    let eased_fade = ease_out_cubic(self.backdrop_fade);
+                    any_drawn |= canvas.draw_image(full_screen, curr, 0.0, eased_fade * scrim_keep);
+                }
             }
             if any_drawn {
-                canvas.draw_quad(full_screen, QuadStyle::solid(TvColors::BACKDROP_SCRIM, 0.0));
                 canvas.draw_gradient(
                     UiRect::new(
                         0.0,
-                        LOGICAL_HEIGHT * 0.45,
-                        LOGICAL_WIDTH,
                         LOGICAL_HEIGHT * 0.55,
+                        LOGICAL_WIDTH,
+                        LOGICAL_HEIGHT * 0.45,
                     ),
                     UiColor::TRANSPARENT,
                     TvColors::BG_CANVAS,
@@ -1128,6 +1241,157 @@ impl HomeScreen {
             }
         }
 
+        struct PreparedCard<'a> {
+            shelf: &'a HomeShelf,
+            entry: &'a ShelfEntry,
+            image_rect: UiRect,
+            artwork_key: Option<String>,
+            secondary: Option<String>,
+            focus_progress: f32,
+            image_resident: bool,
+        }
+
+        impl<'a> PreparedCard<'a> {
+            fn new(
+                shelf: &'a HomeShelf,
+                entry: &'a ShelfEntry,
+                image_rect: UiRect,
+                focus_progress: f32,
+            ) -> Self {
+                let artwork_key =
+                    HomeScreen::entry_card_artwork(entry, shelf.aspect).map(|(k, _, _, _, _)| k);
+                let secondary = match entry {
+                    ShelfEntry::LibraryTile(_) => None,
+                    ShelfEntry::Media(item) => {
+                        HomeScreen::secondary_label_for_item(&shelf.id, item)
+                    }
+                };
+                Self {
+                    shelf,
+                    entry,
+                    image_rect,
+                    artwork_key,
+                    secondary,
+                    focus_progress,
+                    image_resident: false,
+                }
+            }
+
+            fn to_spec(&self) -> MediaCardSpec<'_> {
+                match self.entry {
+                    ShelfEntry::LibraryTile(view) => MediaCardSpec {
+                        image_rect: self.image_rect,
+                        aspect: self.shelf.aspect,
+                        image_cache_key: self.artwork_key.as_deref(),
+                        fallback_seed: &view.id,
+                        primary_text: &view.name,
+                        secondary_text: None,
+                        progress_ratio: 0.0,
+                        played: false,
+                        unplayed_count: None,
+                        focus_progress: self.focus_progress,
+                        overlay_center_label: true,
+                    },
+                    ShelfEntry::Media(item) => {
+                        let unplayed =
+                            if matches!(item.kind, MediaItemKind::Series | MediaItemKind::Season) {
+                                item.user_data.unplayed_item_count
+                            } else {
+                                None
+                            };
+                        MediaCardSpec {
+                            image_rect: self.image_rect,
+                            aspect: self.shelf.aspect,
+                            image_cache_key: self.artwork_key.as_deref(),
+                            fallback_seed: &item.id,
+                            primary_text: HomeScreen::primary_label_for_item(item),
+                            secondary_text: self.secondary.as_deref(),
+                            progress_ratio: item.progress_ratio(),
+                            played: item.user_data.played,
+                            unplayed_count: unplayed,
+                            focus_progress: self.focus_progress,
+                            overlay_center_label: false,
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut headings: Vec<((f32, f32), String)> = Vec::with_capacity(self.shelves.len());
+        let mut cards: Vec<PreparedCard<'_>> = Vec::with_capacity(24);
+
+        for (s_idx, shelf) in self.shelves.iter().enumerate() {
+            let row_top = self.shelf_top_y(s_idx) - self.scroll_y;
+            let row_h = shelf.total_row_height();
+            if row_top + row_h < -40.0 || row_top > LOGICAL_HEIGHT + 40.0 {
+                continue;
+            }
+
+            let heading = if shelf.linked_library.is_some() {
+                format!("{}  >", shelf.title)
+            } else {
+                shelf.title.clone()
+            };
+            headings.push(((HEADER_SIDE_PADDING, row_top + 6.0), heading));
+
+            let (card_w, card_h) = shelf.card_dimensions();
+            let cards_y = row_top + 42.0 + SHELF_SCALE_PAD_Y;
+
+            let mut deferred_focused = None;
+            for (c_idx, entry) in shelf.entries.iter().enumerate() {
+                let card_x = shelf.card_x(c_idx) - shelf.scroll_x;
+                if card_x + card_w < -60.0 || card_x > LOGICAL_WIDTH + 60.0 {
+                    continue;
+                }
+                let f_prog = shelf.card_focus_progress.get(c_idx).copied().unwrap_or(0.0);
+                if f_prog > 0.01
+                    && !self.focus_in_header
+                    && s_idx == self.focused_shelf
+                    && c_idx == shelf.focused_col
+                {
+                    deferred_focused = Some((c_idx, card_x, f_prog));
+                    continue;
+                }
+                cards.push(PreparedCard::new(
+                    shelf,
+                    entry,
+                    UiRect::new(card_x, cards_y, card_w, card_h),
+                    f_prog,
+                ));
+            }
+
+            if let Some((f_col, card_x, f_prog)) = deferred_focused {
+                cards.push(PreparedCard::new(
+                    shelf,
+                    &shelf.entries[f_col],
+                    UiRect::new(card_x, cards_y, card_w, card_h),
+                    f_prog,
+                ));
+            }
+        }
+
+        // Pass 1A: card backing/fallback surfaces coalesce into 1 SDF draw call.
+        for card in &cards {
+            let spec = card.to_spec();
+            paint_media_card_pass(canvas, &spec, CardPass::FallbackSurface);
+        }
+
+        // Pass 1B: resident poster textures draw back-to-back without shader switching.
+        for card in &mut cards {
+            let resident = {
+                let spec = card.to_spec();
+                paint_media_card_poster(canvas, &spec)
+            };
+            card.image_resident = resident;
+        }
+
+        // Pass 2: progress bars, unplayed/played badges, and focus rings coalesce into 1 SDF draw.
+        for card in &cards {
+            let spec = card.to_spec();
+            paint_media_card_pass(canvas, &spec, CardPass::Overlay);
+        }
+
+        // Pass 3: empty state, shelf headings, and all card labels coalesce into 1 glyph-atlas draw.
         if self.shelves.is_empty() {
             let msg = if self.is_loading {
                 "Loading library shelves..."
@@ -1144,125 +1408,21 @@ impl HomeScreen {
             );
         }
 
-        for (s_idx, shelf) in self.shelves.iter().enumerate() {
-            let row_top = self.shelf_top_y(s_idx) - self.scroll_y;
-            let row_h = shelf.total_row_height();
-            if row_top + row_h < -40.0 || row_top > LOGICAL_HEIGHT + 40.0 {
-                continue;
-            }
-
-            let heading = if shelf.linked_library.is_some() {
-                format!("{}  >", shelf.title)
-            } else {
-                shelf.title.clone()
-            };
+        for (pos, heading) in &headings {
             canvas.draw_text(
-                (HEADER_SIDE_PADDING, row_top + 6.0),
-                &heading,
+                *pos,
+                heading,
                 TextStyle::new(26.0, TvColors::TEXT_PRIMARY, FontWeight::Bold),
             );
+        }
 
-            let (card_w, card_h) = shelf.card_dimensions();
-            let cards_y = row_top + 42.0 + SHELF_SCALE_PAD_Y;
-
-            // Draw focused card last so its 1.07x scale overlaps neighbors.
-            let mut deferred_focused = None;
-            for (c_idx, entry) in shelf.entries.iter().enumerate() {
-                let card_x = shelf.card_x(c_idx) - shelf.scroll_x;
-                if card_x + card_w < -60.0 || card_x > LOGICAL_WIDTH + 60.0 {
-                    continue;
-                }
-                let f_prog = shelf.card_focus_progress.get(c_idx).copied().unwrap_or(0.0);
-                if f_prog > 0.01
-                    && !self.focus_in_header
-                    && s_idx == self.focused_shelf
-                    && c_idx == shelf.focused_col
-                {
-                    deferred_focused = Some(c_idx);
-                    continue;
-                }
-                self.render_shelf_entry(
-                    canvas,
-                    shelf,
-                    entry,
-                    UiRect::new(card_x, cards_y, card_w, card_h),
-                    f_prog,
-                );
-            }
-
-            if let Some(f_col) = deferred_focused {
-                let card_x = shelf.card_x(f_col) - shelf.scroll_x;
-                let f_prog = shelf.card_focus_progress.get(f_col).copied().unwrap_or(1.0);
-                self.render_shelf_entry(
-                    canvas,
-                    shelf,
-                    &shelf.entries[f_col],
-                    UiRect::new(card_x, cards_y, card_w, card_h),
-                    f_prog,
-                );
-            }
+        for card in &cards {
+            let spec = card.to_spec();
+            paint_media_card_labels_with_residency(canvas, &spec, card.image_resident);
         }
 
         self.header
             .render(canvas, -self.scroll_y, self.focus_in_header);
-    }
-
-    fn render_shelf_entry(
-        &self,
-        canvas: &mut dyn ScreenCanvas,
-        shelf: &HomeShelf,
-        entry: &ShelfEntry,
-        image_rect: UiRect,
-        focus_progress: f32,
-    ) {
-        let artwork_key = Self::entry_card_artwork(entry, shelf.aspect).map(|(k, _, _, _, _)| k);
-
-        match entry {
-            ShelfEntry::LibraryTile(view) => {
-                paint_media_card(
-                    canvas,
-                    &MediaCardSpec {
-                        image_rect,
-                        aspect: shelf.aspect,
-                        image_cache_key: artwork_key.as_deref(),
-                        fallback_seed: &view.id,
-                        primary_text: &view.name,
-                        secondary_text: None,
-                        progress_ratio: 0.0,
-                        played: false,
-                        unplayed_count: None,
-                        focus_progress,
-                        overlay_center_label: true,
-                    },
-                );
-            }
-            ShelfEntry::Media(item) => {
-                let primary = Self::primary_label_for_item(item);
-                let secondary = Self::secondary_label_for_item(&shelf.id, item);
-                let unplayed = if matches!(item.kind, MediaItemKind::Series | MediaItemKind::Season)
-                {
-                    item.user_data.unplayed_item_count
-                } else {
-                    None
-                };
-                paint_media_card(
-                    canvas,
-                    &MediaCardSpec {
-                        image_rect,
-                        aspect: shelf.aspect,
-                        image_cache_key: artwork_key.as_deref(),
-                        fallback_seed: &item.id,
-                        primary_text: primary,
-                        secondary_text: secondary.as_deref(),
-                        progress_ratio: item.progress_ratio(),
-                        played: item.user_data.played,
-                        unplayed_count: unplayed,
-                        focus_progress,
-                        overlay_center_label: false,
-                    },
-                );
-            }
-        }
     }
 }
 
@@ -1401,5 +1561,127 @@ mod tests {
             button: PointerButton::Back,
         });
         assert_eq!(second_back.signal, Some(HomeNavSignal::RequestExitPrompt));
+    }
+
+    #[test]
+    fn home_prefers_series_poster_on_latest_episodes_and_clean_thumbs_on_next_up() {
+        let tv_view = LibraryView {
+            id: "lib-anime".to_string(),
+            name: "Anime".to_string(),
+            collection_type: CollectionType::TvShows,
+            primary_image_tag: Some("v-anime".to_string()),
+            ..Default::default()
+        };
+        let resume_many: Vec<MediaItem> = (0..10)
+            .map(|i| MediaItem {
+                id: format!("res-{i}"),
+                name: format!("Episode {i}"),
+                series_name: Some(format!("Show {i}")),
+                kind: MediaItemKind::Episode,
+                parent_index_number: Some(1),
+                index_number: Some(i + 1),
+                primary_image_tag: Some(format!("raw-grab-{i}")),
+                parent_thumb_item_id: Some(format!("ser-{i}")),
+                parent_thumb_image_tag: Some(format!("clean-thumb-{i}")),
+                ..Default::default()
+            })
+            .collect();
+        let next_up_ep = MediaItem {
+            id: "nu-5".to_string(),
+            name: "Phantoms of the Dead".to_string(),
+            series_id: Some("ser-frieren".to_string()),
+            series_name: Some("Frieren".to_string()),
+            kind: MediaItemKind::Episode,
+            parent_index_number: Some(1),
+            index_number: Some(5),
+            primary_image_tag: Some("raw-sub-grab".to_string()),
+            parent_backdrop_item_id: Some("ser-frieren".to_string()),
+            parent_backdrop_image_tags: vec!["clean-bg-frieren".to_string()],
+            ..Default::default()
+        };
+        let latest_ep = MediaItem {
+            id: "lat-ep-12".to_string(),
+            name: "Final Stage".to_string(),
+            series_id: Some("ser-initial".to_string()),
+            series_name: Some("Apex".to_string()),
+            kind: MediaItemKind::Episode,
+            parent_index_number: Some(2),
+            index_number: Some(12),
+            primary_image_tag: Some("ep12-16x9-still".to_string()),
+            primary_image_aspect_ratio: Some(1.7777778),
+            series_primary_image_tag: Some("ser-initial-poster".to_string()),
+            ..Default::default()
+        };
+
+        let mut home = HomeScreen::new();
+        let mut actions = home.apply_event(&CoreEvent::HomeLoaded {
+            feed: HomeFeed {
+                views: vec![tv_view.clone()],
+                resume: resume_many,
+                next_up: vec![next_up_ep],
+                latest_rows: vec![LatestLibraryRow {
+                    view: tv_view,
+                    items: vec![latest_ep],
+                }],
+            },
+        });
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            AppAction::RequestImage {
+                item_id,
+                image_type: ImageType::Thumb,
+                tag: Some(tag),
+                ..
+            } if item_id == "ser-0" && tag == "clean-thumb-0"
+        )));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            AppAction::RequestImage {
+                item_id,
+                image_type: ImageType::Backdrop,
+                tag: Some(tag),
+                max_width: 480,
+                ..
+            } if item_id == "ser-frieren" && tag == "clean-bg-frieren"
+        )));
+
+        // Scroll down to expose Latest shelf and verify 2:3 series poster + labels + animation settle.
+        for _ in 0..3 {
+            let step = home.handle_input(&key_down(KeyCode::Down));
+            actions.extend(step.actions);
+        }
+        assert!(home.is_scrolling());
+        assert!(home.is_animating());
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            AppAction::RequestImage {
+                item_id,
+                image_type: ImageType::Primary,
+                tag: Some(tag),
+                max_width: 360,
+                ..
+            } if item_id == "ser-initial" && tag == "ser-initial-poster"
+        )));
+
+        for _ in 0..40 {
+            let _ = home.tick(0.05);
+        }
+        assert!(!home.is_scrolling());
+        assert!(!home.is_animating());
+
+        let mut canvas = DrawCommandList::new();
+        home.render(&mut canvas);
+        let texts: Vec<&str> = canvas
+            .commands()
+            .iter()
+            .filter_map(|c| match c {
+                super::super::keyboard::DrawCommand::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"Frieren"));
+        assert!(texts.contains(&"S1:E5 - Phantoms of the Dead"));
+        assert!(texts.contains(&"Apex"));
+        assert!(texts.contains(&"S2:E12"));
     }
 }

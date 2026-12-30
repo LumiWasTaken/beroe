@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 pub use beroe_backend as backend;
 pub use beroe_models as models;
@@ -7,8 +7,9 @@ use beroe_backend::{
     InputEvent, KeyCode, PlayerEvent, PointerButton, PointerIdleTracker, RenderMode, VideoRect,
 };
 use beroe_models::{
-    AppAction, AuthSession, CoreEvent, DecodedImageBitmap, HomeFeed, ItemDetailBundle, LibraryView,
-    PlaybackPlan, SavedAccountsState, SearchResults, SubtitleTrackData, UserSettings,
+    AppAction, AuthSession, CoreEvent, DecodedImageBitmap, DecodedImageFormat, HomeFeed,
+    ItemDetailBundle, LibraryView, PlaybackPlan, SavedAccountsState, SearchResults, ServerEndpoint,
+    SubtitleTrackData, UserSettings,
 };
 
 pub mod render;
@@ -16,9 +17,13 @@ pub mod screens;
 pub mod theme;
 
 pub use render::{
-    BatchRenderer, CardDrawParams, FontWeight, FrameConfig, FrameStats, GlApi, GlError, GlFlavor,
-    SdfRectSpec, TextAlign, TextRenderer, TextureCache, TextureHandle, UiRenderer, UvRect,
-    PLAYBACK_TEXTURE_FLOOR_BYTES, TV_TEXTURE_VRAM_BUDGET_BYTES,
+    brand_mark_rgba64, BatchRenderer, CardDrawParams, FontWeight, FrameConfig, FrameStats, GlApi,
+    GlError, GlFlavor, SdfRectSpec, TextAlign, TextRenderer, TextureCache, TextureHandle,
+    UiRenderer, UvRect, BRAND_MARK_CACHE_KEY, BRAND_MARK_SIZE, PLAYBACK_TEXTURE_FLOOR_BYTES,
+    TV_TEXTURE_VRAM_BUDGET_BYTES,
+};
+pub use screens::header::{
+    paint_beroe_brand_mark, paint_jellyfin_brand_mark, BRAND_LOGO_CACHE_KEY,
 };
 pub use screens::{
     DetailScreen, HomeScreen, LibraryScreen, OnboardingScreen, OnboardingStep, PlayerOsd,
@@ -45,7 +50,47 @@ pub const LOGICAL_CANVAS_WIDTH: u32 = 1920;
 pub const LOGICAL_CANVAS_HEIGHT: u32 = 1080;
 
 const ERROR_TOAST_DURATION_SEC: f32 = 4.5;
+const IN_FLIGHT_IMAGE_TTL_SEC: f32 = 15.0;
 const MAX_ROUTE_STACK_DEPTH: usize = 12;
+
+#[allow(dead_code)]
+trait ScreenActivityFallback {
+    fn is_scrolling(&self) -> bool {
+        false
+    }
+
+    fn is_animating(&self) -> bool {
+        false
+    }
+
+    fn has_visual_activity(&self) -> bool {
+        false
+    }
+}
+
+impl ScreenActivityFallback for OnboardingScreen {
+    fn has_visual_activity(&self) -> bool {
+        self.is_text_input_active() || self.step() == OnboardingStep::QuickConnect
+    }
+}
+impl ScreenActivityFallback for HomeScreen {}
+impl ScreenActivityFallback for LibraryScreen {}
+impl ScreenActivityFallback for DetailScreen {}
+impl ScreenActivityFallback for SearchScreen {
+    fn has_visual_activity(&self) -> bool {
+        self.is_searching() || self.is_text_input_active()
+    }
+}
+impl ScreenActivityFallback for SettingsScreen {
+    fn has_visual_activity(&self) -> bool {
+        self.is_modal_open()
+    }
+}
+impl ScreenActivityFallback for PlayerOsd {
+    fn has_visual_activity(&self) -> bool {
+        true
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScreenId {
@@ -223,8 +268,112 @@ const fn to_render_align(a: CanvasTextAlign) -> TextAlign {
     }
 }
 
+#[inline]
+pub fn cover_uv_rect(tex_w: u32, tex_h: u32, rect_w: f32, rect_h: f32) -> UvRect {
+    if (tex_w <= 2 && tex_h <= 2)
+        || tex_w == 0
+        || tex_h == 0
+        || !(rect_w > 0.0 && rect_h > 0.0 && rect_w.is_finite() && rect_h.is_finite())
+    {
+        return UvRect::FULL;
+    }
+    let tex_aspect = (tex_w as f32) / (tex_h.max(1) as f32);
+    let rect_aspect = rect_w / rect_h.max(1e-4);
+    if (tex_aspect - rect_aspect).abs() <= 1e-4 {
+        UvRect::FULL
+    } else if tex_aspect > rect_aspect {
+        let vis_u = (rect_aspect / tex_aspect).clamp(0.0, 1.0);
+        let pad_u = (1.0 - vis_u) * 0.5;
+        UvRect::new(pad_u, 0.0, 1.0 - pad_u, 1.0)
+    } else {
+        let vis_v = (tex_aspect / rect_aspect).clamp(0.0, 1.0);
+        let pad_v = (1.0 - vis_v) * 0.5;
+        UvRect::new(0.0, pad_v, 1.0, 1.0 - pad_v)
+    }
+}
+
+#[inline]
+pub fn contain_rect_left(bounds: UiRect, tex_w: u32, tex_h: u32) -> UiRect {
+    if tex_w == 0
+        || tex_h == 0
+        || !(bounds.w > 0.0 && bounds.h > 0.0 && bounds.w.is_finite() && bounds.h.is_finite())
+    {
+        return bounds;
+    }
+    let tex_aspect = (tex_w as f32) / (tex_h.max(1) as f32);
+    let box_aspect = bounds.w / bounds.h.max(1e-4);
+    if (tex_aspect - box_aspect).abs() <= 1e-4 {
+        bounds
+    } else if tex_aspect > box_aspect {
+        let fit_h = (bounds.w / tex_aspect).clamp(1.0, bounds.h);
+        UiRect::new(
+            bounds.x,
+            bounds.y + (bounds.h - fit_h) * 0.5,
+            bounds.w,
+            fit_h,
+        )
+    } else {
+        let fit_w = (bounds.h * tex_aspect).clamp(1.0, bounds.w);
+        UiRect::new(bounds.x, bounds.y, fit_w, bounds.h)
+    }
+}
+
+#[inline]
+fn is_brand_mark_key(cache_key: &str) -> bool {
+    matches!(cache_key, BRAND_MARK_CACHE_KEY | BRAND_LOGO_CACHE_KEY)
+}
+
+#[inline]
+fn is_logo_contain_key(cache_key: &str) -> bool {
+    cache_key.contains(":Logo:") || cache_key.starts_with("logo:")
+}
+
+impl GlScreenCanvas<'_> {
+    pub fn draw_image_contain(
+        &mut self,
+        rect: UiRect,
+        cache_key: &str,
+        radius: f32,
+        alpha: f32,
+    ) -> bool {
+        if is_brand_mark_key(cache_key) {
+            return self.draw_image(rect, cache_key, radius, alpha);
+        }
+        let Some(h) = self.renderer.textures.get(cache_key) else {
+            return false;
+        };
+        let a = (alpha * h.alpha).clamp(0.0, 1.0);
+        if a > 0.001 {
+            let fitted = contain_rect_left(rect, h.width, h.height);
+            self.renderer.batch.draw_textured_quad_with_format(
+                &self.renderer.gl,
+                to_theme_rect(fitted),
+                UvRect::FULL,
+                h.texture_id,
+                Color::new(1.0, 1.0, 1.0, a),
+                radius,
+                false,
+            );
+        }
+        true
+    }
+}
+
 impl ScreenCanvas for GlScreenCanvas<'_> {
     fn draw_quad(&mut self, rect: UiRect, style: QuadStyle) {
+        if !self.renderer.batch.is_video_active()
+            && rect.x <= 0.0
+            && rect.y <= 0.0
+            && rect.w >= LOGICAL_WIDTH
+            && rect.h >= LOGICAL_HEIGHT
+            && style.fill == TvColors::BG_CANVAS
+            && style.border_width <= 0.001
+            && style.shadow_blur <= 0.01
+            && style.radius <= 0.05
+        {
+            // begin_frame already cleared the framebuffer to BG_CANVAS.
+            return;
+        }
         let has_glow = style.shadow_blur > 0.01
             && style.shadow_color.a > 0
             && (style.shadow_color.r > 0 || style.shadow_color.g > 0 || style.shadow_color.b > 0);
@@ -309,21 +458,109 @@ impl ScreenCanvas for GlScreenCanvas<'_> {
     }
 
     fn draw_image(&mut self, rect: UiRect, cache_key: &str, radius: f32, alpha: f32) -> bool {
+        if is_brand_mark_key(cache_key) {
+            let a = alpha.clamp(0.0, 1.0);
+            if a > 0.001 {
+                self.renderer.batch.draw_textured_quad_with_format(
+                    &self.renderer.gl,
+                    to_theme_rect(rect),
+                    UvRect::FULL,
+                    self.renderer.batch.brand_mark_texture_id(),
+                    Color::new(1.0, 1.0, 1.0, a),
+                    radius,
+                    false,
+                );
+            }
+            return true;
+        }
         let Some(h) = self.renderer.textures.get(cache_key) else {
             return false;
         };
         let a = (alpha * h.alpha).clamp(0.0, 1.0);
         if a > 0.001 {
-            self.renderer.batch.draw_textured_quad(
+            let (draw_rect, uv, opaque) = if is_logo_contain_key(cache_key) {
+                (
+                    to_theme_rect(contain_rect_left(rect, h.width, h.height)),
+                    UvRect::FULL,
+                    false,
+                )
+            } else {
+                (
+                    to_theme_rect(rect),
+                    cover_uv_rect(h.width, h.height, rect.w, rect.h),
+                    h.format == DecodedImageFormat::Rgb565,
+                )
+            };
+            self.renderer.batch.draw_textured_quad_with_format(
                 &self.renderer.gl,
-                to_theme_rect(rect),
-                UvRect::FULL,
+                draw_rect,
+                uv,
                 h.texture_id,
                 Color::new(1.0, 1.0, 1.0, a),
                 radius,
+                opaque,
             );
         }
         true
+    }
+
+    fn draw_image_tinted(
+        &mut self,
+        rect: UiRect,
+        cache_key: &str,
+        radius: f32,
+        tint: UiColor,
+    ) -> bool {
+        if is_brand_mark_key(cache_key) {
+            let mut c = to_theme_color(tint);
+            c.a = c.a.clamp(0.0, 1.0);
+            if c.a > 0.001 {
+                self.renderer.batch.draw_textured_quad_with_format(
+                    &self.renderer.gl,
+                    to_theme_rect(rect),
+                    UvRect::FULL,
+                    self.renderer.batch.brand_mark_texture_id(),
+                    c,
+                    radius,
+                    false,
+                );
+            }
+            return true;
+        }
+        let Some(h) = self.renderer.textures.get(cache_key) else {
+            return false;
+        };
+        let mut c = to_theme_color(tint);
+        c.a = (c.a * h.alpha).clamp(0.0, 1.0);
+        if c.a > 0.001 {
+            let (draw_rect, uv, opaque) = if is_logo_contain_key(cache_key) {
+                (
+                    to_theme_rect(contain_rect_left(rect, h.width, h.height)),
+                    UvRect::FULL,
+                    false,
+                )
+            } else {
+                (
+                    to_theme_rect(rect),
+                    cover_uv_rect(h.width, h.height, rect.w, rect.h),
+                    h.format == DecodedImageFormat::Rgb565,
+                )
+            };
+            self.renderer.batch.draw_textured_quad_with_format(
+                &self.renderer.gl,
+                draw_rect,
+                uv,
+                h.texture_id,
+                c,
+                radius,
+                opaque,
+            );
+        }
+        true
+    }
+
+    fn is_image_resident(&self, cache_key: &str) -> bool {
+        is_brand_mark_key(cache_key) || self.renderer.textures.peek(cache_key).is_some()
     }
 
     fn draw_text(&mut self, pos: (f32, f32), text: &str, style: TextStyle) {
@@ -359,18 +596,36 @@ impl ScreenCanvas for GlScreenCanvas<'_> {
             );
             return;
         }
-        let fitted = match style.max_width {
-            Some(w) => {
-                self.renderer
-                    .text
-                    .truncate_single_line_ellipsis(text, weight, style.size_px, w)
-            }
-            None => text
+        if let Some(w) = style.max_width {
+            let max_w = w.max(1.0);
+            let bx = match align {
+                TextAlign::Left => pos.0,
+                TextAlign::Center => pos.0 - max_w * 0.5,
+                TextAlign::Right => pos.0 - max_w,
+            };
+            let _ = self.renderer.text.draw_text_ellipsis(
+                &self.renderer.gl,
+                &mut self.renderer.batch,
+                text,
+                Rect::new(bx, pos.1, max_w, style.size_px.max(1.0)),
+                weight,
+                style.size_px,
+                color,
+                align,
+            );
+            return;
+        }
+        let clean_owned: String;
+        let line = if text.bytes().any(|b| b == b'\n' || b == b'\r') {
+            clean_owned = text
                 .chars()
                 .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-                .collect(),
+                .collect();
+            clean_owned.as_str()
+        } else {
+            text
         };
-        if fitted.is_empty() {
+        if line.is_empty() {
             return;
         }
         let draw_x = match align {
@@ -380,7 +635,7 @@ impl ScreenCanvas for GlScreenCanvas<'_> {
                     - self
                         .renderer
                         .text
-                        .measure_line(&fitted, weight, style.size_px)
+                        .measure_line(line, weight, style.size_px)
                         .width
                         * 0.5
             }
@@ -389,14 +644,14 @@ impl ScreenCanvas for GlScreenCanvas<'_> {
                     - self
                         .renderer
                         .text
-                        .measure_line(&fitted, weight, style.size_px)
+                        .measure_line(line, weight, style.size_px)
                         .width
             }
         };
         let _ = self.renderer.text.draw_text_line(
             &self.renderer.gl,
             &mut self.renderer.batch,
-            &fitted,
+            line,
             (draw_x, pos.1),
             weight,
             style.size_px,
@@ -450,12 +705,13 @@ pub struct UiApp {
     home: HomeScreen,
     route_stack: Vec<RouteEntry>,
     cached_suggestions: Vec<String>,
-    in_flight_images: HashSet<String>,
+    in_flight_images: HashMap<String, f32>,
     outbox: VecDeque<AppAction>,
     pointer_tracker: PointerIdleTracker,
     render_mode: RenderMode,
     video_rect: Option<VideoRect>,
     pending_frame_dt: f32,
+    onboarding_busy: bool,
     exit_prompt_open: bool,
     exit_confirm_focused: bool,
     exit_cancel_anim: f32,
@@ -481,12 +737,13 @@ impl UiApp {
             home,
             route_stack: vec![RouteEntry::Onboarding],
             cached_suggestions: Vec::new(),
-            in_flight_images: HashSet::with_capacity(64),
+            in_flight_images: HashMap::with_capacity(64),
             outbox: VecDeque::with_capacity(32),
             pointer_tracker: PointerIdleTracker::default(),
             render_mode: RenderMode::OpenGlFramebuffer,
             video_rect: None,
             pending_frame_dt: 0.0,
+            onboarding_busy: false,
             exit_prompt_open: false,
             exit_confirm_focused: false,
             exit_cancel_anim: 1.0,
@@ -517,8 +774,13 @@ impl UiApp {
     pub fn bootstrap_saved_accounts(&mut self, saved: &SavedAccountsState) {
         let boot_actions = self.onboarding.bootstrap_from_saved(saved);
         if let Some(session) = saved.active_session().cloned() {
+            let _ = self.onboarding.apply_event(&CoreEvent::ServersDiscovered {
+                servers: Vec::new(),
+            });
+            self.onboarding_busy = false;
             self.push_action(AppAction::ResumeSession { session });
         } else {
+            self.onboarding_busy = true;
             self.enqueue_actions(boot_actions);
         }
     }
@@ -635,7 +897,7 @@ impl UiApp {
     }
 
     pub fn clear_in_flight_image(&mut self, cache_key: &str) {
-        if self.in_flight_images.remove(cache_key) {
+        if self.in_flight_images.remove(cache_key).is_some() {
             self.sync_image_trackers();
         }
     }
@@ -807,16 +1069,28 @@ impl UiApp {
             | CoreEvent::ServerConnected { .. }
             | CoreEvent::PublicUsersLoaded { .. }
             | CoreEvent::QuickConnectUpdated { .. } => {
+                self.onboarding_busy = false;
                 let actions = self.onboarding.apply_event(event);
                 self.enqueue_actions(actions);
             }
             CoreEvent::Authenticated { session } => {
+                self.onboarding_busy = false;
+                if self.onboarding.active_server().is_none() && !session.server_url.is_empty() {
+                    let mut srv = ServerEndpoint::new(&session.server_name, &session.server_url);
+                    srv.id = (!session.server_id.is_empty()).then(|| session.server_id.clone());
+                    let _ = self
+                        .onboarding
+                        .apply_event(&CoreEvent::ServerConnected { server: srv });
+                }
                 let actions = self.onboarding.apply_event(event);
                 self.set_session(Some(session.clone()));
                 self.enqueue_actions(actions);
                 self.push_action(AppAction::LoadHome);
             }
-            CoreEvent::SignedOut => self.reset_to_onboarding(self.account_exit_step()),
+            CoreEvent::SignedOut => {
+                self.onboarding_busy = false;
+                self.reset_to_onboarding(self.account_exit_step());
+            }
             CoreEvent::HomeLoaded { feed } => {
                 self.refresh_cached_suggestions(feed);
                 let mut actions = self.home.apply_event(event);
@@ -866,6 +1140,7 @@ impl UiApp {
             }
             CoreEvent::Error { context, message } => {
                 log::warn!("ui core error ({context}): {message}");
+                self.onboarding_busy = false;
                 self.in_flight_images.clear();
                 self.sync_image_trackers();
                 if self.active_screen() == ScreenId::Onboarding {
@@ -1030,6 +1305,16 @@ impl UiApp {
         let dt = dt_sec.max(0.0);
         self.pending_frame_dt += dt;
         let _ = self.pointer_tracker.tick(dt);
+        if dt > 0.0 && !self.in_flight_images.is_empty() {
+            let prev_len = self.in_flight_images.len();
+            self.in_flight_images.retain(|_, ttl| {
+                *ttl -= dt;
+                *ttl > 0.0
+            });
+            if self.in_flight_images.len() != prev_len {
+                self.sync_image_trackers();
+            }
+        }
         self.sync_image_trackers();
         if let Some((_, rem)) = &mut self.error_toast {
             *rem -= dt;
@@ -1086,9 +1371,11 @@ impl UiApp {
         self.render_with_config(config)
     }
 
-    pub fn render_with_config(&mut self, config: FrameConfig) -> FrameStats {
-        let dt = std::mem::take(&mut self.pending_frame_dt);
-        let _ = self.renderer.begin_frame(config, dt);
+    pub fn take_pending_frame_dt(&mut self) -> f32 {
+        std::mem::take(&mut self.pending_frame_dt)
+    }
+
+    pub fn paint_and_finish_frame(&mut self) -> FrameStats {
         {
             let mut canvas = GlScreenCanvas::new(&mut self.renderer);
             Self::paint_active_layer(
@@ -1103,6 +1390,91 @@ impl UiApp {
             );
         }
         self.renderer.end_frame()
+    }
+
+    pub fn render_with_config(&mut self, config: FrameConfig) -> FrameStats {
+        let dt = self.take_pending_frame_dt();
+        let upload_budget = if self.is_scrolling() {
+            0
+        } else {
+            self.renderer.textures.max_uploads_per_frame()
+        };
+        let _ = self
+            .renderer
+            .begin_frame_with_budget(config, dt, upload_budget);
+        self.paint_and_finish_frame()
+    }
+
+    pub fn is_scrolling(&self) -> bool {
+        match self.route_stack.last() {
+            Some(RouteEntry::Home { .. }) => {
+                let s: &HomeScreen = &self.home;
+                s.is_scrolling()
+            }
+            Some(RouteEntry::Library { screen, .. }) => {
+                let s: &LibraryScreen = screen.as_ref();
+                s.is_scrolling()
+            }
+            Some(RouteEntry::Detail { screen, .. }) => {
+                let s: &DetailScreen = screen.as_ref();
+                s.is_scrolling()
+            }
+            Some(RouteEntry::Search { screen, .. }) => {
+                let s: &SearchScreen = screen.as_ref();
+                s.is_scrolling()
+            }
+            Some(RouteEntry::Settings { screen }) => {
+                let s: &SettingsScreen = screen.as_ref();
+                s.is_scrolling()
+            }
+            None | Some(RouteEntry::Onboarding | RouteEntry::Player { .. }) => false,
+        }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        let exit_anim = self.exit_prompt_open && {
+            let c_tgt = if self.exit_confirm_focused { 0.0 } else { 1.0 };
+            (self.exit_cancel_anim - c_tgt).abs() > 0.005
+                || (self.exit_confirm_anim - (1.0 - c_tgt)).abs() > 0.005
+        };
+        let screen_active = match self.route_stack.last() {
+            None | Some(RouteEntry::Onboarding) => {
+                let s: &OnboardingScreen = &self.onboarding;
+                self.onboarding_busy
+                    || s.has_visual_activity()
+                    || s.is_animating()
+                    || s.is_scrolling()
+            }
+            Some(RouteEntry::Home { .. }) => {
+                let s: &HomeScreen = &self.home;
+                s.has_visual_activity() || s.is_animating() || s.is_scrolling()
+            }
+            Some(RouteEntry::Library { screen, .. }) => {
+                let s: &LibraryScreen = screen.as_ref();
+                s.has_visual_activity() || s.is_animating() || s.is_scrolling()
+            }
+            Some(RouteEntry::Detail { screen, .. }) => {
+                let s: &DetailScreen = screen.as_ref();
+                s.has_visual_activity() || s.is_animating() || s.is_scrolling()
+            }
+            Some(RouteEntry::Search { screen, .. }) => {
+                let s: &SearchScreen = screen.as_ref();
+                s.has_visual_activity() || s.is_animating() || s.is_scrolling()
+            }
+            Some(RouteEntry::Settings { screen }) => {
+                let s: &SettingsScreen = screen.as_ref();
+                s.has_visual_activity() || s.is_animating() || s.is_scrolling()
+            }
+            Some(RouteEntry::Player { .. }) => true,
+        };
+        screen_active || exit_anim
+    }
+
+    pub fn has_visual_activity(&self) -> bool {
+        self.is_animating()
+            || self.renderer.textures.needs_redraw()
+            || !self.outbox.is_empty()
+            || self.error_toast.is_some()
     }
 
     pub fn destroy(&mut self) {
@@ -1214,7 +1586,7 @@ impl UiApp {
         let outbox = &self.outbox;
         let mut keep = |key: &str| -> bool {
             textures.contains_or_pending(key)
-                || in_flight.contains(key)
+                || in_flight.contains_key(key)
                 || outbox.iter().any(
                     |a| matches!(a, AppAction::RequestImage { cache_key, .. } if cache_key == key),
                 )
@@ -1455,16 +1827,32 @@ impl UiApp {
                                 server_url: srv.base_url.clone(),
                             });
                         }
+                    } else if self.onboarding.server_cards().is_empty() {
+                        self.push_action(AppAction::DiscoverServers);
                     }
                 }
                 AppAction::SwitchServer => {
                     self.reset_to_onboarding(OnboardingStep::ServerSelect);
                     self.push_action(action);
+                    if self.onboarding.server_cards().is_empty() {
+                        self.push_action(AppAction::DiscoverServers);
+                    }
                 }
                 AppAction::SignOut => {
                     let step = self.account_exit_step();
                     self.reset_to_onboarding(step);
                     self.push_action(action);
+                    if let Some(srv) = self.onboarding.active_server() {
+                        if step == OnboardingStep::PublicUsers
+                            && self.onboarding.public_users().is_empty()
+                        {
+                            self.push_action(AppAction::LoadPublicUsers {
+                                server_url: srv.base_url.clone(),
+                            });
+                        }
+                    } else if self.onboarding.server_cards().is_empty() {
+                        self.push_action(AppAction::DiscoverServers);
+                    }
                 }
                 _ => self.push_action(action),
             }
@@ -1478,9 +1866,23 @@ impl UiApp {
     }
 
     fn push_action(&mut self, action: AppAction) {
+        if matches!(action, AppAction::CancelQuickConnect) {
+            self.onboarding_busy = false;
+        } else if matches!(
+            action,
+            AppAction::DiscoverServers
+                | AppAction::ConnectToServer { .. }
+                | AppAction::LoadPublicUsers { .. }
+                | AppAction::AuthenticateByName { .. }
+                | AppAction::StartQuickConnect { .. }
+                | AppAction::PollQuickConnect { .. }
+                | AppAction::ResumeSession { .. }
+        ) {
+            self.onboarding_busy = true;
+        }
         if let AppAction::RequestImage { ref cache_key, .. } = action {
             let duplicate = self.renderer.textures.contains_or_pending(cache_key)
-                || self.in_flight_images.contains(cache_key)
+                || self.in_flight_images.contains_key(cache_key)
                 || self.outbox.iter().any(
                     |a| matches!(a, AppAction::RequestImage { cache_key: k, .. } if k == cache_key),
                 );
@@ -1490,7 +1892,8 @@ impl UiApp {
             if self.in_flight_images.len() >= 512 {
                 self.in_flight_images.clear();
             }
-            self.in_flight_images.insert(cache_key.clone());
+            self.in_flight_images
+                .insert(cache_key.clone(), IN_FLIGHT_IMAGE_TTL_SEC);
         }
         self.outbox.push_back(action);
     }
@@ -1628,5 +2031,35 @@ impl UiApp {
             )
             .with_max_width(rect.w - 36.0),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_uv_rect_crops_center_without_stretching_and_preserves_tiny_textures() {
+        // 16:9 texture inside a 2:3 portrait card crops U around 0.5.
+        let uv_h = cover_uv_rect(1600, 900, 300.0, 450.0);
+        assert!((uv_h.v0 - 0.0).abs() < 1e-5 && (uv_h.v1 - 1.0).abs() < 1e-5);
+        assert!((uv_h.u0 + uv_h.u1 - 1.0).abs() < 1e-5);
+        assert!(((uv_h.u1 - uv_h.u0) - (2.0 / 3.0) / (16.0 / 9.0)).abs() < 1e-4);
+
+        // 2:3 poster inside a 16:9 thumb card crops V around 0.5.
+        let uv_v = cover_uv_rect(600, 900, 480.0, 270.0);
+        assert!((uv_v.u0 - 0.0).abs() < 1e-5 && (uv_v.u1 - 1.0).abs() < 1e-5);
+        assert!((uv_v.v0 + uv_v.v1 - 1.0).abs() < 1e-5);
+        assert!(((uv_v.v1 - uv_v.v0) - (2.0 / 3.0) / (16.0 / 9.0)).abs() < 1e-4);
+
+        // 1x1 solid white texture stays UvRect::FULL.
+        assert_eq!(cover_uv_rect(1, 1, 480.0, 270.0), UvRect::FULL);
+
+        // Wide clearlogo fits left-aligned without cropping.
+        let logo_box = UiRect::new(420.0, 140.0, 560.0, 110.0);
+        let fitted_wide = contain_rect_left(logo_box, 800, 100);
+        assert!((fitted_wide.x - 420.0).abs() < 1e-4);
+        assert!((fitted_wide.w - 560.0).abs() < 1e-4);
+        assert!((fitted_wide.h - 70.0).abs() < 1e-4);
     }
 }

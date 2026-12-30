@@ -4,7 +4,7 @@ use beroe_models::{
     SavedAccountsState, ServerEndpoint,
 };
 
-use super::header::paint_jellyfin_brand_mark;
+use super::header::paint_beroe_brand_mark;
 use super::keyboard::{
     ease_out_cubic, paint_checkmark_glyph, paint_media_card, paint_tv_button, step_focus_progress,
     FontWeight, KeyboardEvent, KeyboardPurpose, MediaCardSpec, OnScreenKeyboard, QuadStyle,
@@ -166,12 +166,39 @@ impl OnboardingScreen {
 
     pub fn bootstrap_from_saved(&mut self, saved: &SavedAccountsState) -> Vec<AppAction> {
         self.saved_servers = saved.servers.clone();
+        if self.active_server.is_none() {
+            if let Some(sess) = saved.active_session() {
+                if !sess.server_url.trim().is_empty() {
+                    let mut ep =
+                        ServerEndpoint::new(sess.server_name.clone(), sess.server_url.clone());
+                    ep.id = (!sess.server_id.trim().is_empty()).then(|| sess.server_id.clone());
+                    self.active_server = Some(ep);
+                }
+            } else if let Some(srv) = saved.active_server().cloned() {
+                self.active_server = Some(srv);
+            }
+        }
         self.rebuild_merged_servers();
         self.server_focus = if self.merged_servers.is_empty() {
             ServerSelectFocus::AddServerBtn
         } else {
             ServerSelectFocus::Card(0)
         };
+        if saved.active_session().is_some() {
+            self.is_discovering = false;
+            Vec::new()
+        } else {
+            self.is_discovering = true;
+            vec![AppAction::DiscoverServers]
+        }
+    }
+
+    pub fn set_discovering(&mut self, discovering: bool) {
+        self.is_discovering = discovering;
+    }
+
+    pub fn refresh_discovery(&mut self) -> Vec<AppAction> {
+        self.status_error = None;
         self.is_discovering = true;
         vec![AppAction::DiscoverServers]
     }
@@ -220,6 +247,25 @@ impl OnboardingScreen {
             self.step,
             OnboardingStep::AddServer | OnboardingStep::ManualLogin
         )
+    }
+
+    pub const fn is_scrolling(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    pub fn is_animating(&self) -> bool {
+        (self.focus_anim - 1.0).abs() > 0.005
+            || self.is_discovering
+            || self.is_connecting
+            || self.is_authenticating
+            || self.is_text_input_active()
+            || self.step == OnboardingStep::QuickConnect
+    }
+
+    #[inline]
+    pub fn has_visual_activity(&self) -> bool {
+        self.is_animating()
     }
 
     fn rebuild_merged_servers(&mut self) {
@@ -354,7 +400,25 @@ impl OnboardingScreen {
                     QuickConnectFocus::CancelBtn
                 };
             }
-            CoreEvent::Authenticated { .. } => {
+            CoreEvent::Authenticated { session } => {
+                if self.active_server.is_none() && !session.server_url.trim().is_empty() {
+                    let mut ep = ServerEndpoint::new(
+                        session.server_name.clone(),
+                        session.server_url.clone(),
+                    );
+                    ep.id =
+                        (!session.server_id.trim().is_empty()).then(|| session.server_id.clone());
+                    self.active_server = Some(ep.clone());
+                    if !self.saved_servers.iter().any(|s| {
+                        (s.id.is_some() && s.id == ep.id)
+                            || s.base_url.eq_ignore_ascii_case(&ep.base_url)
+                    }) {
+                        self.saved_servers.push(ep);
+                        self.rebuild_merged_servers();
+                    }
+                }
+                self.is_discovering = false;
+                self.is_connecting = false;
                 self.is_authenticating = false;
                 self.modal_keyboard = None;
                 self.manual_password.clear();
@@ -1560,11 +1624,15 @@ impl OnboardingScreen {
     }
 
     fn render_brand_lockup(&self, canvas: &mut dyn ScreenCanvas, top_y: f32) {
-        let mark_rect = UiRect::new(LOGICAL_WIDTH * 0.5 - 118.0, top_y, 44.0, 44.0);
-        paint_jellyfin_brand_mark(canvas, mark_rect);
+        let mark_size = 46.0;
+        let gap = 14.0;
+        let word_w = canvas.measure_text("Beroe", 32.0, FontWeight::Bold);
+        let start_x = (LOGICAL_WIDTH - (mark_size + gap + word_w)) * 0.5;
+        let mark_rect = UiRect::new(start_x, top_y, mark_size, mark_size);
+        paint_beroe_brand_mark(canvas, mark_rect);
         canvas.draw_text(
-            (mark_rect.right() + 14.0, top_y + 5.0),
-            "Jellyfin",
+            (mark_rect.right() + gap, top_y + 6.0),
+            "Beroe",
             TextStyle::new(32.0, TvColors::TEXT_PRIMARY, FontWeight::Bold),
         );
     }
@@ -1641,7 +1709,7 @@ impl OnboardingScreen {
             );
 
             let badge = UiRect::new(draw_rect.x + 22.0, draw_rect.y + 24.0, 44.0, 44.0);
-            paint_jellyfin_brand_mark(canvas, badge);
+            paint_beroe_brand_mark(canvas, badge);
 
             let display_name = if entry.endpoint.name.is_empty() {
                 "Jellyfin Server"

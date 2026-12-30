@@ -1,6 +1,7 @@
 //! Shelf-packed `1024x1024` `fontdue` glyph atlas.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -98,6 +99,53 @@ struct LoadedFace {
     source: FontSource,
 }
 
+#[derive(Clone, Debug)]
+struct EllipsizeCacheEntry {
+    weight: FontWeight,
+    quantized_px: u16,
+    max_width_q: u32,
+    source: Box<str>,
+    fitted: Arc<str>,
+    width: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShapedGlyphQuad {
+    dx: f32,
+    dy: f32,
+    width: f32,
+    height: f32,
+    uv: UvRect,
+}
+
+#[derive(Clone, Debug)]
+struct ShapedLine {
+    weight: FontWeight,
+    quantized_px: u16,
+    text: Box<str>,
+    quads: Box<[ShapedGlyphQuad]>,
+    advance: f32,
+}
+
+#[inline]
+fn hash_ellipsize_lookup(weight: FontWeight, q_px: u16, max_width_q: u32, text: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    weight.hash(&mut h);
+    q_px.hash(&mut h);
+    max_width_q.hash(&mut h);
+    text.hash(&mut h);
+    h.finish()
+}
+
+#[inline]
+fn hash_shaped_lookup(weight: FontWeight, q_px: u16, text: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    weight.hash(&mut h);
+    q_px.hash(&mut h);
+    text.hash(&mut h);
+    h.finish()
+}
+
 pub struct TextRenderer {
     // Slots 0..3: primary faces; slots 3..6: embedded NotoSans fallbacks for missing glyphs.
     faces: [LoadedFace; 6],
@@ -108,6 +156,9 @@ pub struct TextRenderer {
     shelf_height: u32,
     atlas_resets: usize,
     glyph_cache: HashMap<GlyphCacheKey, CachedGlyph>,
+    advance_cache: std::sync::Mutex<HashMap<GlyphCacheKey, f32>>,
+    ellipsize_cache: std::sync::Mutex<HashMap<u64, EllipsizeCacheEntry>>,
+    shaped_cache: HashMap<u64, ShapedLine>,
 }
 
 impl std::fmt::Debug for TextRenderer {
@@ -242,6 +293,9 @@ impl TextRenderer {
             shelf_height: 0,
             atlas_resets: 0,
             glyph_cache: HashMap::with_capacity(512),
+            advance_cache: std::sync::Mutex::new(HashMap::with_capacity(512)),
+            ellipsize_cache: std::sync::Mutex::new(HashMap::with_capacity(256)),
+            shaped_cache: HashMap::with_capacity(256),
         })
     }
 
@@ -269,11 +323,44 @@ impl TextRenderer {
         self.atlas_resets
     }
 
+    #[inline]
+    fn advance_with_guard<'a>(
+        &'a self,
+        adv_guard: &mut Option<std::sync::MutexGuard<'a, HashMap<GlyphCacheKey, f32>>>,
+        slot: usize,
+        q_key_px: u16,
+        px: f32,
+        ch: char,
+    ) -> f32 {
+        let key = GlyphCacheKey {
+            face_slot: slot as u8,
+            quantized_px: q_key_px,
+            ch,
+        };
+        if let Some(g) = self.glyph_cache.get(&key) {
+            return g.advance_width;
+        }
+        if adv_guard.is_none() {
+            *adv_guard = self.advance_cache.lock().ok();
+        }
+        if let Some(guard) = adv_guard.as_ref() {
+            if let Some(&adv) = guard.get(&key) {
+                return adv;
+            }
+        }
+        let adv = self.faces[slot].font.metrics(ch, px).advance_width;
+        if let Some(guard) = adv_guard.as_mut() {
+            guard.insert(key, adv);
+        }
+        adv
+    }
+
     pub fn measure_line(&self, text: &str, weight: FontWeight, size_px: f32) -> TextMetrics {
-        let px = quantize_px(size_px);
+        let (q_key_px, px) = quantize_px_with_key(size_px);
         let (ascent, line_h) = self.vertical_metrics(weight, px);
         let mut width = 0.0f32;
         let mut prev: Option<(usize, char)> = None;
+        let mut adv_guard = None;
 
         for ch in text.chars() {
             if ch == '\n' || ch == '\r' {
@@ -288,15 +375,149 @@ impl TextRenderer {
                     }
                 }
             }
-            width += font.metrics(resolved_ch, px).advance_width;
+            width += self.advance_with_guard(&mut adv_guard, slot, q_key_px, px, resolved_ch);
             prev = Some((slot, resolved_ch));
         }
+        drop(adv_guard);
 
         TextMetrics {
             width: width.max(0.0),
             height: line_h,
             ascent,
         }
+    }
+
+    fn truncate_single_line_arc(
+        &self,
+        text: &str,
+        weight: FontWeight,
+        size_px: f32,
+        max_width: f32,
+    ) -> (Arc<str>, f32) {
+        if max_width <= 0.0 || text.is_empty() {
+            return (Arc::from(""), 0.0);
+        }
+        let has_newlines = text.bytes().any(|b| b == b'\n' || b == b'\r');
+        let owned_clean: String;
+        let trimmed = if has_newlines {
+            owned_clean = text
+                .chars()
+                .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                .collect();
+            owned_clean.trim_end()
+        } else {
+            text.trim_end()
+        };
+        if trimmed.is_empty() {
+            return (Arc::from(""), 0.0);
+        }
+
+        let (q_key_px, px) = quantize_px_with_key(size_px);
+        let max_width_q = (max_width * 4.0).round().max(0.0) as u32;
+        let hash_key = hash_ellipsize_lookup(weight, q_key_px, max_width_q, trimmed);
+        if let Ok(guard) = self.ellipsize_cache.lock() {
+            if let Some(hit) = guard.get(&hash_key) {
+                if hit.weight == weight
+                    && hit.quantized_px == q_key_px
+                    && hit.max_width_q == max_width_q
+                    && hit.source.as_ref() == trimmed
+                {
+                    return (Arc::clone(&hit.fitted), hit.width);
+                }
+            }
+        }
+
+        let ellipsis = self.preferred_ellipsis_str(weight);
+        let ellipsis_w = self.measure_line(ellipsis, weight, px).width;
+        let target_w = max_width - ellipsis_w;
+
+        let mut total_w = 0.0f32;
+        let mut prev: Option<(usize, char)> = None;
+        let mut cut_byte = 0usize;
+        let mut cut_w = 0.0f32;
+        let mut overflowed = false;
+        let mut adv_guard = None;
+
+        for (byte_idx, ch) in trimmed.char_indices() {
+            let (slot, resolved_ch) = self.resolve_face_and_char(weight, ch);
+            let mut step_w =
+                self.advance_with_guard(&mut adv_guard, slot, q_key_px, px, resolved_ch);
+            if let Some((prev_slot, prev_ch)) = prev {
+                if prev_slot == slot {
+                    if let Some(kern) =
+                        self.faces[slot]
+                            .font
+                            .horizontal_kern(prev_ch, resolved_ch, px)
+                    {
+                        step_w += kern;
+                    }
+                }
+            }
+            let next_w = total_w + step_w;
+            if next_w <= target_w {
+                cut_byte = byte_idx + ch.len_utf8();
+                cut_w = next_w;
+            }
+            if next_w > max_width {
+                overflowed = true;
+                break;
+            }
+            total_w = next_w;
+            prev = Some((slot, resolved_ch));
+        }
+        drop(adv_guard);
+
+        if !overflowed {
+            let fitted: Arc<str> = Arc::from(trimmed);
+            let final_w = total_w.max(0.0);
+            if let Ok(mut guard) = self.ellipsize_cache.lock() {
+                if guard.len() >= 512 {
+                    guard.clear();
+                }
+                guard.insert(
+                    hash_key,
+                    EllipsizeCacheEntry {
+                        weight,
+                        quantized_px: q_key_px,
+                        max_width_q,
+                        source: trimmed.into(),
+                        fitted: Arc::clone(&fitted),
+                        width: final_w,
+                    },
+                );
+            }
+            return (fitted, final_w);
+        }
+        if ellipsis_w > max_width {
+            return (Arc::from(""), 0.0);
+        }
+        let prefix = trimmed[..cut_byte].trim_end();
+        let mut result = String::with_capacity(prefix.len() + ellipsis.len());
+        result.push_str(prefix);
+        result.push_str(ellipsis);
+        let final_w = if prefix.len() == cut_byte {
+            (cut_w + ellipsis_w).max(0.0)
+        } else {
+            self.measure_line(&result, weight, px).width
+        };
+        let fitted: Arc<str> = Arc::from(result);
+        if let Ok(mut guard) = self.ellipsize_cache.lock() {
+            if guard.len() >= 512 {
+                guard.clear();
+            }
+            guard.insert(
+                hash_key,
+                EllipsizeCacheEntry {
+                    weight,
+                    quantized_px: q_key_px,
+                    max_width_q,
+                    source: trimmed.into(),
+                    fitted: Arc::clone(&fitted),
+                    width: final_w,
+                },
+            );
+        }
+        (fitted, final_w)
     }
 
     pub fn truncate_single_line_ellipsis(
@@ -306,36 +527,9 @@ impl TextRenderer {
         size_px: f32,
         max_width: f32,
     ) -> String {
-        let single_line: String = text
-            .chars()
-            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-            .collect();
-        let trimmed = single_line.trim_end();
-        if max_width <= 0.0 || trimmed.is_empty() {
-            return String::new();
-        }
-        if self.measure_line(trimmed, weight, size_px).width <= max_width {
-            return trimmed.to_string();
-        }
-
-        let ellipsis = self.preferred_ellipsis_str(weight);
-        let ellipsis_w = self.measure_line(ellipsis, weight, size_px).width;
-        if ellipsis_w > max_width {
-            return String::new();
-        }
-
-        let target_w = max_width - ellipsis_w;
-        let mut kept = String::new();
-        for ch in trimmed.chars() {
-            kept.push(ch);
-            if self.measure_line(&kept, weight, size_px).width > target_w {
-                kept.pop();
-                break;
-            }
-        }
-        let mut result = kept.trim_end().to_string();
-        result.push_str(ellipsis);
-        result
+        self.truncate_single_line_arc(text, weight, size_px, max_width)
+            .0
+            .to_string()
     }
 
     pub fn layout_multiline(
@@ -452,12 +646,36 @@ impl TextRenderer {
             return 0.0;
         }
         let (q_key_px, px) = quantize_px_with_key(size_px);
-        let (ascent, _) = self.vertical_metrics(weight, px);
+        let base_x = pos.0.round();
+        let base_y = pos.1.round();
 
-        let mut pen_x = pos.0.round();
-        let baseline_y = (pos.1 + ascent).round();
-        let start_x = pen_x;
+        let s_hash = hash_shaped_lookup(weight, q_key_px, text);
+        let tex = self.atlas_tex;
+        if let Some(shaped) = self.shaped_cache.get(&s_hash) {
+            if shaped.weight == weight
+                && shaped.quantized_px == q_key_px
+                && shaped.text.as_ref() == text
+            {
+                let adv = shaped.advance;
+                for q in shaped.quads.iter() {
+                    batch.draw_glyph_quad(
+                        gl,
+                        Rect::new(base_x + q.dx, base_y + q.dy, q.width, q.height),
+                        q.uv,
+                        tex,
+                        color,
+                    );
+                }
+                return adv;
+            }
+        }
+
+        let (ascent, _) = self.vertical_metrics(weight, px);
+        let mut pen_x = 0.0f32;
+        let baseline_rel_y = ascent.round();
+        let resets_before = self.atlas_resets;
         let mut prev: Option<(u8, char)> = None;
+        let mut quads = Vec::with_capacity(text.len());
 
         for ch in text.chars() {
             if ch == '\n' || ch == '\r' {
@@ -479,11 +697,18 @@ impl TextRenderer {
 
             let glyph = self.get_or_rasterize_glyph(gl, batch, slot_u8, q_key_px, px, resolved_ch);
             if glyph.has_bitmap {
-                let gx = (pen_x + glyph.xmin).round();
-                let gy = (baseline_y - glyph.height - glyph.ymin).round();
+                let dx = (pen_x + glyph.xmin).round();
+                let dy = (baseline_rel_y - glyph.height - glyph.ymin).round();
+                quads.push(ShapedGlyphQuad {
+                    dx,
+                    dy,
+                    width: glyph.width,
+                    height: glyph.height,
+                    uv: glyph.uv,
+                });
                 batch.draw_glyph_quad(
                     gl,
-                    Rect::new(gx, gy, glyph.width, glyph.height),
+                    Rect::new(base_x + dx, base_y + dy, glyph.width, glyph.height),
                     glyph.uv,
                     self.atlas_tex,
                     color,
@@ -493,7 +718,23 @@ impl TextRenderer {
             prev = Some((slot_u8, resolved_ch));
         }
 
-        pen_x - start_x
+        if self.atlas_resets == resets_before {
+            if self.shaped_cache.len() >= 512 {
+                self.shaped_cache.clear();
+            }
+            self.shaped_cache.insert(
+                s_hash,
+                ShapedLine {
+                    weight,
+                    quantized_px: q_key_px,
+                    text: text.into(),
+                    quads: quads.into_boxed_slice(),
+                    advance: pen_x,
+                },
+            );
+        }
+
+        pen_x
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -508,15 +749,14 @@ impl TextRenderer {
         color: Color,
         align: TextAlign,
     ) -> f32 {
-        if !bounds.is_non_empty() || text.is_empty() {
+        if bounds.width <= 0.0 || text.is_empty() || color.a <= 0.001 {
             return 0.0;
         }
-        let fitted = self.truncate_single_line_ellipsis(text, weight, size_px, bounds.width);
+        let (fitted, fitted_w) = self.truncate_single_line_arc(text, weight, size_px, bounds.width);
         if fitted.is_empty() {
             return 0.0;
         }
-        let metrics = self.measure_line(&fitted, weight, size_px);
-        let x = aligned_x(bounds, metrics.width, align);
+        let x = aligned_x(bounds, fitted_w, align);
         self.draw_text_line(gl, batch, &fitted, (x, bounds.y), weight, size_px, color)
     }
 
@@ -642,6 +882,7 @@ impl TextRenderer {
         gl.delete_texture(self.atlas_tex);
         self.atlas_tex = 0;
         self.glyph_cache.clear();
+        self.shaped_cache.clear();
     }
 
     fn get_or_rasterize_glyph(
@@ -722,12 +963,16 @@ impl TextRenderer {
             has_bitmap: true,
         };
         self.glyph_cache.insert(key, entry);
+        if let Ok(mut guard) = self.advance_cache.lock() {
+            guard.insert(key, metrics.advance_width);
+        }
         entry
     }
 
     fn reset_atlas(&mut self, gl: &GlApi, batch: &mut BatchRenderer) {
         batch.flush(gl);
         self.glyph_cache.clear();
+        self.shaped_cache.clear();
         self.shelf_x = 1;
         self.shelf_y = 1;
         self.shelf_height = 0;

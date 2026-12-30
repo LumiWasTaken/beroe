@@ -1,7 +1,9 @@
+use std::borrow::Cow;
+
 use beroe_backend::{InputEvent, KeyCode, PointerButton};
 use beroe_models::{
     AppAction, AuthSession, CardAspect, CoreEvent, ImageType, ItemDetailBundle, MediaItem,
-    MediaItemKind, MediaStream, MediaStreamType, PersonRoleKind, UserSettings,
+    MediaItemKind, MediaStream, MediaStreamType, PersonCredit, PersonRoleKind, UserSettings,
 };
 
 use crate::theme::{CardMetrics, TypographyScale};
@@ -12,9 +14,9 @@ use super::header::{
 };
 use super::keyboard::{
     compute_safe_zone_scroll_x, ease_out_cubic, exp_smooth, paint_checkmark_glyph,
-    paint_media_card, paint_tv_button, step_focus_progress, FontWeight, MediaCardSpec, QuadStyle,
-    RequestedImageTracker, ScreenCanvas, TextAlign, TextStyle, TvColors, UiColor, UiRect,
-    LOGICAL_HEIGHT, LOGICAL_WIDTH,
+    paint_media_card_layer, paint_tv_button, step_focus_progress, FontWeight, MediaCardLayer,
+    MediaCardSpec, QuadStyle, RequestedImageTracker, ScreenCanvas, TextAlign, TextStyle, TvColors,
+    UiColor, UiRect, LOGICAL_HEIGHT, LOGICAL_WIDTH,
 };
 
 const HERO_TOP_Y: f32 = HEADER_HEIGHT + 18.0;
@@ -134,6 +136,28 @@ impl StripFocus {
         self.scroll_x = 0.0;
         self.target_x = 0.0;
         self.anim = vec![0.0; len];
+    }
+
+    #[inline]
+    fn is_scrolling(&self) -> bool {
+        (self.scroll_x - self.target_x).abs() > 0.25
+    }
+
+    fn is_animating(&self, active: bool, len: usize) -> bool {
+        if self.is_scrolling() {
+            return true;
+        }
+        if len == 0 {
+            return false;
+        }
+        let focus = self.focused.min(len - 1);
+        if active && self.anim.get(focus).copied().unwrap_or(0.0) < 1.0 - 0.005 {
+            return true;
+        }
+        self.anim.iter().take(len).enumerate().any(|(i, &v)| {
+            let tgt = if active && i == focus { 1.0 } else { 0.0 };
+            (v - tgt).abs() > 0.005
+        })
     }
 
     fn tick(&mut self, active: bool, dt: f32) {
@@ -292,6 +316,53 @@ impl DetailScreen {
     pub fn sync_resident_images<F: FnMut(&str) -> bool>(&mut self, mut keep: F) {
         self.requested_images.retain(&mut keep);
         self.header.sync_resident_images(keep);
+    }
+
+    #[inline]
+    pub fn is_scrolling(&self) -> bool {
+        (self.scroll_y - self.target_scroll_y).abs() > 0.25
+            || self.seasons.is_scrolling()
+            || self.episodes.is_scrolling()
+            || self.cast.is_scrolling()
+            || self.similar.is_scrolling()
+    }
+
+    pub fn is_animating(&self) -> bool {
+        let ok = self.modal.is_none();
+        let backdrop_fading = self.enable_backdrops
+            && !self.bundle.item.id.is_empty()
+            && self.bundle.item.best_backdrop_source().is_some()
+            && self.backdrop_fade < 1.0;
+        self.is_scrolling()
+            || backdrop_fading
+            || self
+                .header
+                .is_animating(ok && self.zone == DetailFocusZone::Header)
+            || self.actions.is_animating(
+                ok && self.zone == DetailFocusZone::Actions,
+                self.action_buttons().len(),
+            )
+            || self.seasons.is_animating(
+                ok && self.zone == DetailFocusZone::SeasonTabs,
+                self.bundle.seasons.len(),
+            )
+            || self.episodes.is_animating(
+                ok && self.zone == DetailFocusZone::Episodes,
+                self.bundle.episodes.len(),
+            )
+            || self.cast.is_animating(
+                ok && self.zone == DetailFocusZone::Cast,
+                self.bundle.item.people.len(),
+            )
+            || self.similar.is_animating(
+                ok && self.zone == DetailFocusZone::Similar,
+                self.bundle.similar.len(),
+            )
+    }
+
+    #[inline]
+    pub fn has_visual_activity(&self) -> bool {
+        self.is_animating()
     }
 
     pub fn capture_snapshot(&self) -> DetailFocusSnapshot {
@@ -1289,6 +1360,8 @@ impl DetailScreen {
         if self.bundle.item.id.is_empty() {
             return out;
         }
+        let max_new = if self.is_scrolling() { 8usize } else { 24usize };
+
         if self.enable_backdrops {
             if let Some((bid, btag)) = self.bundle.item.best_backdrop_source() {
                 push_img(
@@ -1303,34 +1376,52 @@ impl DetailScreen {
                 );
             }
         }
-        if let Some((key, id, tag)) = poster_key(&self.bundle.item) {
+        if let Some((lid, ltag)) = self.bundle.item.best_logo_source() {
+            push_img(
+                &mut self.requested_images,
+                &mut out,
+                format!("logo:{lid}:{ltag}:w600"),
+                lid,
+                ImageType::Logo,
+                ltag,
+                600,
+                None,
+            );
+        }
+        if let Some((key, id, kind, tag)) = poster_artwork(&self.bundle.item) {
             push_img(
                 &mut self.requested_images,
                 &mut out,
                 key,
                 &id,
-                ImageType::Primary,
+                kind,
                 &tag,
                 360,
                 None,
             );
         }
+
+        let min_sy = self.scroll_y.min(self.target_scroll_y);
+        let max_sy = self.scroll_y.max(self.target_scroll_y);
         let (_, eps_y, cast_y, sim_y, _) = self.section_offsets();
+
         if let Some(ey) = eps_y {
             for (i, ep) in self.bundle.episodes.iter().enumerate() {
-                let ry = ey + 46.0 + (i as f32) * (EPISODE_ROW_H + EPISODE_ROW_GAP)
-                    - self.target_scroll_y;
-                if out.len() < 10 && ry + EPISODE_ROW_H >= -120.0 && ry <= LOGICAL_HEIGHT + 120.0 {
-                    if let Some((id, kind, tag)) =
-                        ep.best_landscape_source().filter(|(_, _, t)| !t.is_empty())
-                    {
+                if out.len() >= max_new {
+                    break;
+                }
+                let abs_y = ey + 46.0 + (i as f32) * (EPISODE_ROW_H + EPISODE_ROW_GAP);
+                if abs_y + EPISODE_ROW_H >= min_sy - 120.0
+                    && abs_y <= max_sy + LOGICAL_HEIGHT + 180.0
+                {
+                    if let Some((key, id, kind, tag)) = episode_artwork(ep) {
                         push_img(
                             &mut self.requested_images,
                             &mut out,
-                            format!("item:{id}:{}:{tag}:w480", kind.as_path_segment()),
-                            id,
+                            key,
+                            &id,
                             kind,
-                            tag,
+                            &tag,
                             480,
                             None,
                         );
@@ -1338,52 +1429,58 @@ impl DetailScreen {
                 }
             }
         }
-        if cast_y.is_some_and(|y| {
-            y - self.target_scroll_y <= LOGICAL_HEIGHT + 120.0
-                && y + SHELF_TOTAL_H - self.target_scroll_y >= -120.0
-        }) {
-            for (i, p) in self.bundle.item.people.iter().enumerate() {
-                let px = HEADER_SIDE_PADDING + (i as f32) * (SHELF_CARD_W + SHELF_GAP_X)
-                    - self.cast.target_x;
-                if out.len() < 10
-                    && px + SHELF_CARD_W >= -80.0
-                    && px <= LOGICAL_WIDTH + 80.0
-                    && !p.id.is_empty()
-                {
-                    if let Some(tag) = p.primary_image_tag.as_deref().filter(|t| !t.is_empty()) {
-                        push_img(
-                            &mut self.requested_images,
-                            &mut out,
-                            format!("item:{}:Primary:{tag}:w360", p.id),
-                            &p.id,
-                            ImageType::Primary,
-                            tag,
-                            360,
-                            None,
-                        );
+        if let Some(cy) = cast_y {
+            if cy <= max_sy + LOGICAL_HEIGHT + 180.0 && cy + SHELF_TOTAL_H >= min_sy - 120.0 {
+                let min_sx = self.cast.scroll_x.min(self.cast.target_x);
+                let max_sx = self.cast.scroll_x.max(self.cast.target_x);
+                for (i, p) in self.bundle.item.people.iter().enumerate() {
+                    if out.len() >= max_new {
+                        break;
+                    }
+                    let abs_x = HEADER_SIDE_PADDING + (i as f32) * (SHELF_CARD_W + SHELF_GAP_X);
+                    if abs_x + SHELF_CARD_W >= min_sx - 120.0
+                        && abs_x <= max_sx + LOGICAL_WIDTH + 240.0
+                    {
+                        if let Some((key, id, tag)) = person_artwork(p) {
+                            push_img(
+                                &mut self.requested_images,
+                                &mut out,
+                                key,
+                                id,
+                                ImageType::Primary,
+                                tag,
+                                360,
+                                None,
+                            );
+                        }
                     }
                 }
             }
         }
-        if sim_y.is_some_and(|y| {
-            y - self.target_scroll_y <= LOGICAL_HEIGHT + 120.0
-                && y + SHELF_TOTAL_H - self.target_scroll_y >= -120.0
-        }) {
-            for (i, sim) in self.bundle.similar.iter().enumerate() {
-                let sx = HEADER_SIDE_PADDING + (i as f32) * (SHELF_CARD_W + SHELF_GAP_X)
-                    - self.similar.target_x;
-                if out.len() < 10 && sx + SHELF_CARD_W >= -80.0 && sx <= LOGICAL_WIDTH + 80.0 {
-                    if let Some((key, id, tag)) = poster_key(sim) {
-                        push_img(
-                            &mut self.requested_images,
-                            &mut out,
-                            key,
-                            &id,
-                            ImageType::Primary,
-                            &tag,
-                            360,
-                            None,
-                        );
+        if let Some(sy) = sim_y {
+            if sy <= max_sy + LOGICAL_HEIGHT + 180.0 && sy + SHELF_TOTAL_H >= min_sy - 120.0 {
+                let min_sx = self.similar.scroll_x.min(self.similar.target_x);
+                let max_sx = self.similar.scroll_x.max(self.similar.target_x);
+                for (i, sim) in self.bundle.similar.iter().enumerate() {
+                    if out.len() >= max_new {
+                        break;
+                    }
+                    let abs_x = HEADER_SIDE_PADDING + (i as f32) * (SHELF_CARD_W + SHELF_GAP_X);
+                    if abs_x + SHELF_CARD_W >= min_sx - 120.0
+                        && abs_x <= max_sx + LOGICAL_WIDTH + 240.0
+                    {
+                        if let Some((key, id, kind, tag)) = poster_artwork(sim) {
+                            push_img(
+                                &mut self.requested_images,
+                                &mut out,
+                                key,
+                                &id,
+                                kind,
+                                &tag,
+                                360,
+                                None,
+                            );
+                        }
                     }
                 }
             }
@@ -1437,16 +1534,16 @@ impl DetailScreen {
 
         if self.enable_backdrops {
             if let Some((bid, btag)) = self.bundle.item.best_backdrop_source() {
+                let scrim_keep = 1.0 - f32::from(TvColors::BACKDROP_SCRIM.a) / 255.0;
                 if canvas.draw_image(
                     full,
                     &format!("backdrop:{bid}:{btag}:w1280"),
                     0.0,
-                    ease_out_cubic(self.backdrop_fade.max(0.85)),
+                    ease_out_cubic(self.backdrop_fade.max(0.85)) * scrim_keep,
                 ) {
-                    canvas.draw_quad(full, QuadStyle::solid(TvColors::BACKDROP_SCRIM, 0.0));
                     canvas.draw_gradient(
-                        UiRect::new(0.0, 0.0, LOGICAL_WIDTH * 0.62, LOGICAL_HEIGHT),
-                        TvColors::BG_CANVAS.with_alpha(0.92),
+                        UiRect::new(0.0, 0.0, LOGICAL_WIDTH * 0.55, LOGICAL_HEIGHT),
+                        TvColors::BG_CANVAS.with_alpha(0.90),
                         UiColor::TRANSPARENT,
                         false,
                         0.0,
@@ -1454,9 +1551,9 @@ impl DetailScreen {
                     canvas.draw_gradient(
                         UiRect::new(
                             0.0,
-                            LOGICAL_HEIGHT * 0.42,
+                            LOGICAL_HEIGHT * 0.52,
                             LOGICAL_WIDTH,
-                            LOGICAL_HEIGHT * 0.58,
+                            LOGICAL_HEIGHT * 0.48,
                         ),
                         UiColor::TRANSPARENT,
                         TvColors::BG_CANVAS,
@@ -1493,12 +1590,7 @@ impl DetailScreen {
         if let Some(ey) = eps_y {
             self.render_episodes(canvas, typo, ey - self.scroll_y);
         }
-        if let Some(cy) = cast_y {
-            self.render_shelf(canvas, typo, cy - self.scroll_y, "Cast & Crew", true);
-        }
-        if let Some(sy) = sim_y {
-            self.render_shelf(canvas, typo, sy - self.scroll_y, "More Like This", false);
-        }
+        self.render_shelves(canvas, typo, cast_y, sim_y);
         self.header.render(
             canvas,
             -self.scroll_y,
@@ -1518,7 +1610,7 @@ impl DetailScreen {
 
         let poster = UiRect::new(HERO_POSTER_X, top, HERO_POSTER_W, HERO_POSTER_H);
         let rad = CardMetrics::TV_1080P.corner_radius_px;
-        let p_key = poster_key(item).map(|(k, _, _)| k);
+        let p_key = poster_artwork(item).map(|(k, _, _, _)| k);
         let fill = if p_key.is_some() {
             TvColors::BG_PAPER
         } else {
@@ -1551,7 +1643,8 @@ impl DetailScreen {
         draw_overlay_progress_and_badge(canvas, poster, item);
 
         let mut cy = top + 4.0;
-        if let Some(series) = item.series_name.as_deref().filter(|s| !s.is_empty()) {
+        let has_crumb = if let Some(series) = item.series_name.as_deref().filter(|s| !s.is_empty())
+        {
             let crumb = item
                 .episode_code()
                 .map(|c| format!("{series}  -  {c}"))
@@ -1563,14 +1656,34 @@ impl DetailScreen {
                     .with_max_width(HERO_RIGHT_W),
             );
             cy += 28.0;
+            true
+        } else {
+            false
+        };
+        let (logo_w, logo_h, logo_step) = if has_crumb {
+            (520.0, 64.0, 68.0)
+        } else {
+            (560.0, 84.0, 92.0)
+        };
+        let logo_drawn = logo_key(item).is_some_and(|key| {
+            canvas.draw_image(
+                UiRect::new(HERO_RIGHT_X, cy, logo_w, logo_h),
+                &key,
+                0.0,
+                1.0,
+            )
+        });
+        if logo_drawn {
+            cy += logo_step;
+        } else {
+            canvas.draw_text(
+                (HERO_RIGHT_X, cy),
+                &item.name,
+                TextStyle::new(typo.hero_title_px, TvColors::TEXT_PRIMARY, FontWeight::Bold)
+                    .with_max_width(HERO_RIGHT_W),
+            );
+            cy += 48.0;
         }
-        canvas.draw_text(
-            (HERO_RIGHT_X, cy),
-            &item.name,
-            TextStyle::new(typo.hero_title_px, TvColors::TEXT_PRIMARY, FontWeight::Bold)
-                .with_max_width(HERO_RIGHT_W),
-        );
-        cy += 48.0;
 
         let mut px = HERO_RIGHT_X;
         if let Some(year) = item.production_year {
@@ -1776,27 +1889,19 @@ impl DetailScreen {
         if vis_y + SEASON_BAR_H < -40.0 || vis_y > LOGICAL_HEIGHT + 40.0 {
             return;
         }
-        canvas.draw_text(
-            (HEADER_SIDE_PADDING, vis_y + 6.0),
-            "Seasons",
-            TextStyle::new(
-                typo.section_title_px,
-                TvColors::TEXT_PRIMARY,
-                FontWeight::Bold,
-            ),
-        );
-        for (i, (season, raw)) in self
-            .bundle
-            .seasons
-            .iter()
-            .zip(self.season_tab_rects(vis_y).0.iter())
-            .enumerate()
-        {
+        let raw_rects = self.season_tab_rects(vis_y).0;
+        let mut visible: Vec<(usize, UiRect, f32, u32)> = Vec::with_capacity(raw_rects.len());
+        for (i, (season, raw)) in self.bundle.seasons.iter().zip(raw_rects.iter()).enumerate() {
             let rect = UiRect::new(raw.x - self.seasons.scroll_x, raw.y, raw.w, raw.h);
             if rect.right() < -40.0 || rect.x > LOGICAL_WIDTH + 40.0 {
                 continue;
             }
             let eased = ease_out_cubic(self.seasons.anim.get(i).copied().unwrap_or(0.0));
+            let unplayed = season.user_data.unplayed_item_count.unwrap_or(0);
+            visible.push((i, rect, eased, unplayed));
+        }
+
+        for &(i, rect, eased, unplayed) in &visible {
             let active = i == self.selected_season;
             let fill = (if active {
                 TvColors::BG_CARD
@@ -1815,6 +1920,34 @@ impl DetailScreen {
                     },
                 ),
             );
+            if unplayed > 0 {
+                let badge = UiRect::new(rect.right() - 38.0, rect.y + 11.0, 28.0, 26.0);
+                canvas.draw_quad(
+                    badge,
+                    QuadStyle::solid(
+                        if eased > 0.5 {
+                            TvColors::BG_CANVAS
+                        } else {
+                            TvColors::ACCENT
+                        },
+                        13.0,
+                    ),
+                );
+            }
+        }
+
+        canvas.draw_text(
+            (HEADER_SIDE_PADDING, vis_y + 6.0),
+            "Seasons",
+            TextStyle::new(
+                typo.section_title_px,
+                TvColors::TEXT_PRIMARY,
+                FontWeight::Bold,
+            ),
+        );
+        for &(i, rect, eased, unplayed) in &visible {
+            let season = &self.bundle.seasons[i];
+            let active = i == self.selected_season;
             let fg = if eased > 0.5 {
                 TvColors::ACCENT_CONTRAST
             } else if active {
@@ -1822,7 +1955,6 @@ impl DetailScreen {
             } else {
                 TvColors::TEXT_SECONDARY
             };
-            let unplayed = season.user_data.unplayed_item_count.unwrap_or(0);
             let (tx, align) = if unplayed > 0 {
                 (rect.x + 20.0, TextAlign::Left)
             } else {
@@ -1844,24 +1976,14 @@ impl DetailScreen {
             );
             if unplayed > 0 {
                 let badge = UiRect::new(rect.right() - 38.0, rect.y + 11.0, 28.0, 26.0);
-                canvas.draw_quad(
-                    badge,
-                    QuadStyle::solid(
-                        if eased > 0.5 {
-                            TvColors::BG_CANVAS
-                        } else {
-                            TvColors::ACCENT
-                        },
-                        13.0,
-                    ),
-                );
+                let txt = if unplayed > 99 {
+                    Cow::Borrowed("99+")
+                } else {
+                    Cow::Owned(unplayed.to_string())
+                };
                 canvas.draw_text(
                     (badge.center().0, badge.y + 4.5),
-                    &if unplayed > 99 {
-                        "99+".to_string()
-                    } else {
-                        unplayed.to_string()
-                    },
+                    &txt,
                     TextStyle::new(
                         13.0,
                         if eased > 0.5 {
@@ -1878,6 +2000,94 @@ impl DetailScreen {
     }
 
     fn render_episodes(&self, canvas: &mut dyn ScreenCanvas, typo: TypographyScale, vis_y: f32) {
+        struct EpisodeRowEntry {
+            idx: usize,
+            row_rect: UiRect,
+            thumb_rect: UiRect,
+            eased: f32,
+            art_key: Option<String>,
+            thumb_resident: bool,
+        }
+
+        let count = self.bundle.episodes.len();
+        if count == 0 {
+            return;
+        }
+        let total_h =
+            46.0 + (count as f32) * EPISODE_ROW_H + ((count - 1) as f32) * EPISODE_ROW_GAP;
+        if vis_y + total_h < -40.0 || vis_y > LOGICAL_HEIGHT + 40.0 {
+            return;
+        }
+
+        let row_w = LOGICAL_WIDTH - HEADER_SIDE_PADDING * 2.0;
+        let mut visible = Vec::with_capacity(8);
+        for (i, ep) in self.bundle.episodes.iter().enumerate() {
+            let ry = vis_y + 46.0 + (i as f32) * (EPISODE_ROW_H + EPISODE_ROW_GAP);
+            if ry + EPISODE_ROW_H < -40.0 || ry > LOGICAL_HEIGHT + 40.0 {
+                continue;
+            }
+            let eased = ease_out_cubic(self.episodes.anim.get(i).copied().unwrap_or(0.0));
+            let row_rect = UiRect::new(HEADER_SIDE_PADDING, ry, row_w, EPISODE_ROW_H);
+            let thumb_rect = UiRect::new(
+                row_rect.x + 14.0,
+                row_rect.y + 11.0,
+                EPISODE_THUMB_W,
+                EPISODE_THUMB_H,
+            );
+            let art_key = episode_artwork(ep).map(|(k, _, _, _)| k);
+            visible.push(EpisodeRowEntry {
+                idx: i,
+                row_rect,
+                thumb_rect,
+                eased,
+                art_key,
+                thumb_resident: false,
+            });
+        }
+
+        for row in &visible {
+            let ep = &self.bundle.episodes[row.idx];
+            let mut style =
+                QuadStyle::solid(TvColors::BG_SURFACE.lerp(TvColors::BG_CARD, row.eased), 8.0);
+            if row.eased > 0.01 {
+                style = style
+                    .with_border(3.5, TvColors::ACCENT.with_alpha(row.eased))
+                    .with_shadow(
+                        10.0 * row.eased,
+                        TvColors::ACCENT.with_alpha(0.26 * row.eased),
+                    );
+            }
+            canvas.draw_quad(row.row_rect, style);
+            canvas.draw_quad(
+                row.thumb_rect,
+                QuadStyle::solid(TvColors::procedural_card_color(&ep.id), 4.0),
+            );
+        }
+
+        for row in &mut visible {
+            if let Some(ref key) = row.art_key {
+                row.thumb_resident = canvas.draw_image(row.thumb_rect, key, 4.0, 1.0);
+            }
+        }
+
+        for row in &visible {
+            let ep = &self.bundle.episodes[row.idx];
+            draw_overlay_progress_and_badge_quads(canvas, row.thumb_rect, ep);
+            let mut rx = row.row_rect.right() - 24.0;
+            if let Some(rt) = ep.formatted_runtime() {
+                rx -= canvas.measure_text(&rt, typo.card_secondary_px, FontWeight::Medium) + 20.0;
+            }
+            if let Some(stars) = ep.community_rating.filter(|r| *r > 0.0) {
+                let st = format!("{stars:.1}");
+                let sw = canvas.measure_text(&st, typo.card_secondary_px, FontWeight::Bold);
+                paint_star_glyph(
+                    canvas,
+                    (rx - sw - 12.0, row.row_rect.y + 27.0),
+                    TvColors::STAR_RATING,
+                );
+            }
+        }
+
         canvas.draw_text(
             (HEADER_SIDE_PADDING, vis_y + 6.0),
             "Episodes",
@@ -1887,48 +2097,14 @@ impl DetailScreen {
                 FontWeight::Bold,
             ),
         );
-        let row_w = LOGICAL_WIDTH - HEADER_SIDE_PADDING * 2.0;
-        for (i, ep) in self.bundle.episodes.iter().enumerate() {
-            let ry = vis_y + 46.0 + (i as f32) * (EPISODE_ROW_H + EPISODE_ROW_GAP);
-            if ry + EPISODE_ROW_H < -40.0 || ry > LOGICAL_HEIGHT + 40.0 {
-                continue;
-            }
-            let eased = ease_out_cubic(self.episodes.anim.get(i).copied().unwrap_or(0.0));
-            let row_rect = UiRect::new(HEADER_SIDE_PADDING, ry, row_w, EPISODE_ROW_H);
-            let mut style =
-                QuadStyle::solid(TvColors::BG_SURFACE.lerp(TvColors::BG_CARD, eased), 8.0);
-            if eased > 0.01 {
-                style = style
-                    .with_border(3.5, TvColors::ACCENT.with_alpha(eased))
-                    .with_shadow(10.0 * eased, TvColors::ACCENT.with_alpha(0.26 * eased));
-            }
-            canvas.draw_quad(row_rect, style);
 
-            let thumb = UiRect::new(
-                row_rect.x + 14.0,
-                row_rect.y + 11.0,
-                EPISODE_THUMB_W,
-                EPISODE_THUMB_H,
-            );
-            canvas.draw_quad(
-                thumb,
-                QuadStyle::solid(TvColors::procedural_card_color(&ep.id), 4.0),
-            );
-            if !ep
-                .best_landscape_source()
-                .map(|(id, k, t)| {
-                    canvas.draw_image(
-                        thumb,
-                        &format!("item:{id}:{}:{t}:w480", k.as_path_segment()),
-                        4.0,
-                        1.0,
-                    )
-                })
-                .unwrap_or(false)
-            {
+        for row in &visible {
+            let ep = &self.bundle.episodes[row.idx];
+            if !row.thumb_resident {
                 canvas.draw_text(
-                    (thumb.center().0, thumb.center().1 - 11.0),
-                    &ep.episode_code().unwrap_or_else(|| format!("E{}", i + 1)),
+                    (row.thumb_rect.center().0, row.thumb_rect.center().1 - 11.0),
+                    &ep.episode_code()
+                        .unwrap_or_else(|| format!("E{}", row.idx + 1)),
                     TextStyle::new(
                         20.0,
                         TvColors::TEXT_PRIMARY.with_alpha(0.88),
@@ -1937,20 +2113,20 @@ impl DetailScreen {
                     .with_align(TextAlign::Center),
                 );
             }
-            draw_overlay_progress_and_badge(canvas, thumb, ep);
+            draw_overlay_badge_label(canvas, row.thumb_rect, ep);
 
-            let info_x = thumb.right() + 24.0;
-            let info_w = (row_rect.right() - info_x - 24.0).max(200.0);
+            let info_x = row.thumb_rect.right() + 24.0;
+            let info_w = (row.row_rect.right() - info_x - 24.0).max(200.0);
             let heading = ep
                 .index_number
                 .map(|n| format!("{n}. {}", ep.name))
                 .unwrap_or_else(|| ep.name.clone());
             canvas.draw_text(
-                (info_x, row_rect.y + 16.0),
+                (info_x, row.row_rect.y + 16.0),
                 &heading,
                 TextStyle::new(
                     21.0,
-                    if eased > 0.5 {
+                    if row.eased > 0.5 {
                         TvColors::ACCENT
                     } else {
                         TvColors::TEXT_PRIMARY
@@ -1960,10 +2136,10 @@ impl DetailScreen {
                 .with_max_width(info_w - 180.0),
             );
 
-            let mut rx = row_rect.right() - 24.0;
+            let mut rx = row.row_rect.right() - 24.0;
             if let Some(rt) = ep.formatted_runtime() {
                 canvas.draw_text(
-                    (rx, row_rect.y + 18.0),
+                    (rx, row.row_rect.y + 18.0),
                     &rt,
                     TextStyle::new(
                         typo.card_secondary_px,
@@ -1976,9 +2152,8 @@ impl DetailScreen {
             }
             if let Some(stars) = ep.community_rating.filter(|r| *r > 0.0) {
                 let st = format!("{stars:.1}");
-                let sw = canvas.measure_text(&st, typo.card_secondary_px, FontWeight::Bold);
                 canvas.draw_text(
-                    (rx, row_rect.y + 18.0),
+                    (rx, row.row_rect.y + 18.0),
                     &st,
                     TextStyle::new(
                         typo.card_secondary_px,
@@ -1987,15 +2162,10 @@ impl DetailScreen {
                     )
                     .with_align(TextAlign::Right),
                 );
-                paint_star_glyph(
-                    canvas,
-                    (rx - sw - 12.0, row_rect.y + 27.0),
-                    TvColors::STAR_RATING,
-                );
             }
             if let Some(ov) = ep.overview.as_deref().filter(|s| !s.is_empty()) {
                 canvas.draw_text(
-                    (info_x, row_rect.y + 52.0),
+                    (info_x, row.row_rect.y + 52.0),
                     ov,
                     TextStyle::new(16.5, TvColors::TEXT_SECONDARY, FontWeight::Regular)
                         .with_max_width(info_w)
@@ -2005,136 +2175,168 @@ impl DetailScreen {
         }
     }
 
-    fn render_shelf(
+    fn render_shelves(
         &self,
         canvas: &mut dyn ScreenCanvas,
         typo: TypographyScale,
-        vis_y: f32,
-        title: &str,
-        is_cast: bool,
+        cast_y: Option<f32>,
+        sim_y: Option<f32>,
     ) {
-        if vis_y + SHELF_TOTAL_H < -40.0 || vis_y > LOGICAL_HEIGHT + 40.0 {
+        struct PreparedShelfCard<'a> {
+            image_rect: UiRect,
+            artwork_key: Option<String>,
+            fallback_seed: &'a str,
+            primary_text: &'a str,
+            secondary_text: Option<Cow<'a, str>>,
+            progress_ratio: f32,
+            played: bool,
+            unplayed_count: Option<u32>,
+            focus_progress: f32,
+        }
+
+        impl PreparedShelfCard<'_> {
+            fn as_spec(&self) -> MediaCardSpec<'_> {
+                MediaCardSpec {
+                    image_rect: self.image_rect,
+                    aspect: CardAspect::Poster2x3,
+                    image_cache_key: self.artwork_key.as_deref(),
+                    fallback_seed: self.fallback_seed,
+                    primary_text: self.primary_text,
+                    secondary_text: self.secondary_text.as_deref(),
+                    progress_ratio: self.progress_ratio,
+                    played: self.played,
+                    unplayed_count: self.unplayed_count,
+                    focus_progress: self.focus_progress,
+                    overlay_center_label: false,
+                }
+            }
+        }
+
+        let ok = self.modal.is_none();
+        let mut headings: Vec<(f32, &'static str)> = Vec::with_capacity(2);
+        let mut cards: Vec<PreparedShelfCard<'_>> = Vec::with_capacity(16);
+
+        if let Some(cy) = cast_y {
+            let vis_y = cy - self.scroll_y;
+            if vis_y + SHELF_TOTAL_H >= -40.0 && vis_y <= LOGICAL_HEIGHT + 40.0 {
+                headings.push((vis_y, "Cast & Crew"));
+                let cards_y = vis_y + 42.0 + SHELF_SCALE_PAD_Y;
+                let active = ok && self.zone == DetailFocusZone::Cast;
+                let mut deferred: Option<PreparedShelfCard<'_>> = None;
+
+                for (i, p) in self.bundle.item.people.iter().enumerate() {
+                    let x = HEADER_SIDE_PADDING + (i as f32) * (SHELF_CARD_W + SHELF_GAP_X)
+                        - self.cast.scroll_x;
+                    if x + SHELF_CARD_W < -60.0 || x > LOGICAL_WIDTH + 60.0 {
+                        continue;
+                    }
+                    let prog = self.cast.anim.get(i).copied().unwrap_or(0.0);
+                    let sub = p
+                        .role
+                        .as_deref()
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or_else(|| person_role_label(&p.kind));
+                    let entry = PreparedShelfCard {
+                        image_rect: UiRect::new(x, cards_y, SHELF_CARD_W, SHELF_CARD_H),
+                        artwork_key: person_artwork(p).map(|(k, _, _)| k),
+                        fallback_seed: if p.id.is_empty() { &p.name } else { &p.id },
+                        primary_text: &p.name,
+                        secondary_text: Some(Cow::Borrowed(sub)),
+                        progress_ratio: 0.0,
+                        played: false,
+                        unplayed_count: None,
+                        focus_progress: prog,
+                    };
+                    if prog > 0.01 && active && i == self.cast.focused {
+                        deferred = Some(entry);
+                    } else {
+                        cards.push(entry);
+                    }
+                }
+                if let Some(focused_card) = deferred {
+                    cards.push(focused_card);
+                }
+            }
+        }
+
+        if let Some(sy) = sim_y {
+            let vis_y = sy - self.scroll_y;
+            if vis_y + SHELF_TOTAL_H >= -40.0 && vis_y <= LOGICAL_HEIGHT + 40.0 {
+                headings.push((vis_y, "More Like This"));
+                let cards_y = vis_y + 42.0 + SHELF_SCALE_PAD_Y;
+                let active = ok && self.zone == DetailFocusZone::Similar;
+                let mut deferred: Option<PreparedShelfCard<'_>> = None;
+
+                for (i, sim) in self.bundle.similar.iter().enumerate() {
+                    let x = HEADER_SIDE_PADDING + (i as f32) * (SHELF_CARD_W + SHELF_GAP_X)
+                        - self.similar.scroll_x;
+                    if x + SHELF_CARD_W < -60.0 || x > LOGICAL_WIDTH + 60.0 {
+                        continue;
+                    }
+                    let prog = self.similar.anim.get(i).copied().unwrap_or(0.0);
+                    let primary =
+                        if matches!(sim.kind, MediaItemKind::Episode | MediaItemKind::Season) {
+                            sim.series_name
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(&sim.name)
+                        } else {
+                            &sim.name
+                        };
+                    let unplayed =
+                        matches!(sim.kind, MediaItemKind::Series | MediaItemKind::Season)
+                            .then_some(sim.user_data.unplayed_item_count)
+                            .flatten();
+                    let entry = PreparedShelfCard {
+                        image_rect: UiRect::new(x, cards_y, SHELF_CARD_W, SHELF_CARD_H),
+                        artwork_key: poster_artwork(sim).map(|(k, _, _, _)| k),
+                        fallback_seed: if sim.id.is_empty() {
+                            &sim.name
+                        } else {
+                            &sim.id
+                        },
+                        primary_text: primary,
+                        secondary_text: sim.production_year.map(|y| Cow::Owned(y.to_string())),
+                        progress_ratio: sim.progress_ratio(),
+                        played: sim.user_data.played,
+                        unplayed_count: unplayed,
+                        focus_progress: prog,
+                    };
+                    if prog > 0.01 && active && i == self.similar.focused {
+                        deferred = Some(entry);
+                    } else {
+                        cards.push(entry);
+                    }
+                }
+                if let Some(focused_card) = deferred {
+                    cards.push(focused_card);
+                }
+            }
+        }
+
+        if headings.is_empty() {
             return;
         }
-        canvas.draw_text(
-            (HEADER_SIDE_PADDING, vis_y + 6.0),
-            title,
-            TextStyle::new(
-                typo.section_title_px,
-                TvColors::TEXT_PRIMARY,
-                FontWeight::Bold,
-            ),
-        );
-        let cards_y = vis_y + 42.0 + SHELF_SCALE_PAD_Y;
-        let (len, strip, active) = if is_cast {
-            (
-                self.bundle.item.people.len(),
-                &self.cast,
-                self.zone == DetailFocusZone::Cast,
-            )
-        } else {
-            (
-                self.bundle.similar.len(),
-                &self.similar,
-                self.zone == DetailFocusZone::Similar,
-            )
-        };
-        let mut deferred = None;
-        for i in 0..len {
-            let x =
-                HEADER_SIDE_PADDING + (i as f32) * (SHELF_CARD_W + SHELF_GAP_X) - strip.scroll_x;
-            if x + SHELF_CARD_W < -60.0 || x > LOGICAL_WIDTH + 60.0 {
-                continue;
-            }
-            let prog = strip.anim.get(i).copied().unwrap_or(0.0);
-            if prog > 0.01 && active && i == strip.focused {
-                deferred = Some(i);
-                continue;
-            }
-            self.paint_shelf_entry(
-                canvas,
-                is_cast,
-                i,
-                UiRect::new(x, cards_y, SHELF_CARD_W, SHELF_CARD_H),
-                prog,
-            );
-        }
-        if let Some(i) = deferred {
-            let x =
-                HEADER_SIDE_PADDING + (i as f32) * (SHELF_CARD_W + SHELF_GAP_X) - strip.scroll_x;
-            self.paint_shelf_entry(
-                canvas,
-                is_cast,
-                i,
-                UiRect::new(x, cards_y, SHELF_CARD_W, SHELF_CARD_H),
-                strip.anim.get(i).copied().unwrap_or(1.0),
-            );
-        }
-    }
 
-    fn paint_shelf_entry(
-        &self,
-        canvas: &mut dyn ScreenCanvas,
-        is_cast: bool,
-        idx: usize,
-        rect: UiRect,
-        prog: f32,
-    ) {
-        if is_cast {
-            let Some(p) = self.bundle.item.people.get(idx) else {
-                return;
-            };
-            let key = p
-                .primary_image_tag
-                .as_deref()
-                .filter(|t| !t.is_empty() && !p.id.is_empty())
-                .map(|t| format!("item:{}:Primary:{t}:w360", p.id));
-            let sub = p
-                .role
-                .as_deref()
-                .filter(|r| !r.is_empty())
-                .unwrap_or_else(|| person_role_label(&p.kind));
-            paint_media_card(
-                canvas,
-                &MediaCardSpec {
-                    image_rect: rect,
-                    aspect: CardAspect::Poster2x3,
-                    image_cache_key: key.as_deref(),
-                    fallback_seed: if p.id.is_empty() { &p.name } else { &p.id },
-                    primary_text: &p.name,
-                    secondary_text: Some(sub),
-                    progress_ratio: 0.0,
-                    played: false,
-                    unplayed_count: None,
-                    focus_progress: prog,
-                    overlay_center_label: false,
-                },
+        for card in &cards {
+            paint_media_card_layer(canvas, &card.as_spec(), MediaCardLayer::ArtworkAndSurface);
+        }
+        for card in &cards {
+            paint_media_card_layer(canvas, &card.as_spec(), MediaCardLayer::ChromeAndBadges);
+        }
+        for &(vis_y, heading) in &headings {
+            canvas.draw_text(
+                (HEADER_SIDE_PADDING, vis_y + 6.0),
+                heading,
+                TextStyle::new(
+                    typo.section_title_px,
+                    TvColors::TEXT_PRIMARY,
+                    FontWeight::Bold,
+                ),
             );
-        } else {
-            let Some(sim) = self.bundle.similar.get(idx) else {
-                return;
-            };
-            let key = poster_key(sim).map(|(k, _, _)| k);
-            let year = sim.production_year.map(|y| y.to_string());
-            let unplayed = matches!(sim.kind, MediaItemKind::Series | MediaItemKind::Season)
-                .then_some(sim.user_data.unplayed_item_count)
-                .flatten();
-            paint_media_card(
-                canvas,
-                &MediaCardSpec {
-                    image_rect: rect,
-                    aspect: CardAspect::Poster2x3,
-                    image_cache_key: key.as_deref(),
-                    fallback_seed: &sim.id,
-                    primary_text: &sim.name,
-                    secondary_text: year.as_deref(),
-                    progress_ratio: sim.progress_ratio(),
-                    played: sim.user_data.played,
-                    unplayed_count: unplayed,
-                    focus_progress: prog,
-                    overlay_center_label: false,
-                },
-            );
+        }
+        for card in &cards {
+            paint_media_card_layer(canvas, &card.as_spec(), MediaCardLayer::Labels);
         }
     }
 
@@ -2315,24 +2517,38 @@ fn modal_row_rects(count: usize) -> (UiRect, Vec<UiRect>) {
     (sheet, rows)
 }
 
-fn poster_key(item: &MediaItem) -> Option<(String, String, String)> {
-    if let Some(tag) = item.primary_image_tag.as_deref().filter(|t| !t.is_empty()) {
-        return Some((
-            format!("item:{}:Primary:{tag}:w360", item.id),
-            item.id.clone(),
-            tag.to_string(),
-        ));
-    }
-    let sid = item.series_id.as_deref().filter(|s| !s.is_empty())?;
-    let stag = item
-        .series_primary_image_tag
-        .as_deref()
-        .filter(|t| !t.is_empty())?;
+fn logo_key(item: &MediaItem) -> Option<String> {
+    let (id, tag) = item.best_logo_source()?;
+    Some(format!("logo:{id}:{tag}:w600"))
+}
+
+fn poster_artwork(item: &MediaItem) -> Option<(String, String, ImageType, String)> {
+    let (id, kind, tag) = item.best_poster_source()?;
     Some((
-        format!("item:{sid}:Primary:{stag}:w360"),
-        sid.to_string(),
-        stag.to_string(),
+        format!("item:{id}:{}:{tag}:w360", kind.as_path_segment()),
+        id.to_string(),
+        kind,
+        tag.to_string(),
     ))
+}
+
+fn episode_artwork(item: &MediaItem) -> Option<(String, String, ImageType, String)> {
+    let (id, kind, tag) = item.best_landscape_source()?;
+    Some((
+        format!("item:{id}:{}:{tag}:w480", kind.as_path_segment()),
+        id.to_string(),
+        kind,
+        tag.to_string(),
+    ))
+}
+
+fn person_artwork(person: &PersonCredit) -> Option<(String, &str, &str)> {
+    let id = person.id.trim();
+    let tag = person.primary_image_tag.as_deref()?.trim();
+    if id.is_empty() || tag.is_empty() {
+        return None;
+    }
+    Some((format!("item:{id}:Primary:{tag}:w360"), id, tag))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2358,7 +2574,25 @@ fn push_img(
     }
 }
 
-fn draw_overlay_progress_and_badge(canvas: &mut dyn ScreenCanvas, rect: UiRect, item: &MediaItem) {
+fn unplayed_badge_label(item: &MediaItem) -> Option<Cow<'static, str>> {
+    let unplayed = matches!(item.kind, MediaItemKind::Series | MediaItemKind::Season)
+        .then_some(item.user_data.unplayed_item_count)
+        .flatten()
+        .unwrap_or(0);
+    if unplayed == 0 {
+        None
+    } else if unplayed > 99 {
+        Some(Cow::Borrowed("99+"))
+    } else {
+        Some(Cow::Owned(unplayed.to_string()))
+    }
+}
+
+fn draw_overlay_progress_and_badge_quads(
+    canvas: &mut dyn ScreenCanvas,
+    rect: UiRect,
+    item: &MediaItem,
+) {
     let ratio = item.progress_ratio();
     if ratio > 0.005 && !item.user_data.played {
         let tr = UiRect::new(rect.x, rect.bottom() - 5.0, rect.w, 5.0);
@@ -2368,25 +2602,10 @@ fn draw_overlay_progress_and_badge(canvas: &mut dyn ScreenCanvas, rect: UiRect, 
             QuadStyle::solid(TvColors::ACCENT, 2.0),
         );
     }
-    let unplayed = matches!(item.kind, MediaItemKind::Series | MediaItemKind::Season)
-        .then_some(item.user_data.unplayed_item_count)
-        .flatten()
-        .unwrap_or(0);
-    if unplayed > 0 {
-        let txt = if unplayed > 99 {
-            "99+".to_string()
-        } else {
-            unplayed.to_string()
-        };
+    if let Some(txt) = unplayed_badge_label(item) {
         let bw = (canvas.measure_text(&txt, 14.5, FontWeight::Bold) + 16.0).max(28.0);
         let br = UiRect::new(rect.right() - bw - 8.0, rect.y + 8.0, bw, 28.0);
         canvas.draw_quad(br, QuadStyle::solid(TvColors::ACCENT, 14.0));
-        canvas.draw_text(
-            (br.center().0, br.y + 5.5),
-            &txt,
-            TextStyle::new(14.5, TvColors::ACCENT_CONTRAST, FontWeight::Bold)
-                .with_align(TextAlign::Center),
-        );
     } else if item.user_data.played {
         let br = UiRect::new(rect.right() - 36.0, rect.y + 8.0, 28.0, 28.0);
         canvas.draw_quad(br, QuadStyle::solid(TvColors::ACCENT, 14.0));
@@ -2398,6 +2617,24 @@ fn draw_overlay_progress_and_badge(canvas: &mut dyn ScreenCanvas, rect: UiRect, 
             TvColors::ACCENT_CONTRAST,
         );
     }
+}
+
+fn draw_overlay_badge_label(canvas: &mut dyn ScreenCanvas, rect: UiRect, item: &MediaItem) {
+    if let Some(txt) = unplayed_badge_label(item) {
+        let bw = (canvas.measure_text(&txt, 14.5, FontWeight::Bold) + 16.0).max(28.0);
+        let br = UiRect::new(rect.right() - bw - 8.0, rect.y + 8.0, bw, 28.0);
+        canvas.draw_text(
+            (br.center().0, br.y + 5.5),
+            &txt,
+            TextStyle::new(14.5, TvColors::ACCENT_CONTRAST, FontWeight::Bold)
+                .with_align(TextAlign::Center),
+        );
+    }
+}
+
+fn draw_overlay_progress_and_badge(canvas: &mut dyn ScreenCanvas, rect: UiRect, item: &MediaItem) {
+    draw_overlay_progress_and_badge_quads(canvas, rect, item);
+    draw_overlay_badge_label(canvas, rect, item);
 }
 
 fn format_hh_mm(ms: u64) -> String {
@@ -2456,7 +2693,7 @@ fn paint_heart_glyph(canvas: &mut dyn ScreenCanvas, (cx, cy): (f32, f32), color:
 
 #[cfg(test)]
 mod tests {
-    use beroe_models::{MediaSourceInfo, PersonCredit, UserItemData, TICKS_PER_SECOND};
+    use beroe_models::{MediaSourceInfo, UserItemData, TICKS_PER_SECOND};
 
     use super::super::keyboard::{DrawCommand, DrawCommandList};
     use super::*;
@@ -2827,5 +3064,150 @@ mod tests {
             .commands()
             .iter()
             .any(|c| matches!(c, DrawCommand::Text { text, .. } if text == "Play")));
+    }
+
+    #[test]
+    fn detail_clearlogo_artwork_sources_batched_shelves_and_activity_flags() {
+        let mut bundle = sample_series_bundle();
+        bundle.item.logo_image_tag = Some("bebop-logo".to_string());
+        if let Some(sim) = bundle.similar.first_mut() {
+            sim.kind = MediaItemKind::Episode;
+            sim.series_id = Some("ser-cham".to_string());
+            sim.series_name = Some("Samurai Champloo".to_string());
+            sim.primary_image_tag = Some("cham-ep-grab".to_string());
+            sim.primary_image_aspect_ratio = Some(1.7777778);
+            sim.series_primary_image_tag = Some("cham-series-poster".to_string());
+        }
+
+        let mut screen = DetailScreen::new("ser-bebop");
+        let actions = screen.apply_event(&CoreEvent::ItemDetailLoaded {
+            detail: Box::new(bundle),
+        });
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            AppAction::RequestImage {
+                cache_key,
+                item_id,
+                image_type: ImageType::Logo,
+                tag: Some(tag),
+                max_width: 600,
+                ..
+            } if cache_key == "logo:ser-bebop:bebop-logo:w600"
+                && item_id == "ser-bebop"
+                && tag == "bebop-logo"
+        )));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            AppAction::RequestImage {
+                cache_key,
+                item_id,
+                image_type: ImageType::Primary,
+                tag: Some(tag),
+                max_width: 360,
+                ..
+            } if cache_key == "item:ser-bebop:Primary:poster-tag:w360"
+                && item_id == "ser-bebop"
+                && tag == "poster-tag"
+        )));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            AppAction::RequestImage {
+                cache_key,
+                item_id,
+                image_type: ImageType::Primary,
+                tag: Some(tag),
+                max_width: 480,
+                ..
+            } if cache_key == "item:ep-1:Primary:ep-tag-1:w480"
+                && item_id == "ep-1"
+                && tag == "ep-tag-1"
+        )));
+
+        let mut fallback_canvas = DrawCommandList::new();
+        fallback_canvas.mark_texture_resident("item:ser-bebop:Primary:poster-tag:w360");
+        screen.render(&mut fallback_canvas);
+        assert!(fallback_canvas
+            .commands()
+            .iter()
+            .any(|c| matches!(c, DrawCommand::Text { text, .. } if text == "Cowboy Bebop")));
+
+        let mut logo_canvas = DrawCommandList::new();
+        logo_canvas.mark_texture_resident("item:ser-bebop:Primary:poster-tag:w360");
+        logo_canvas.mark_texture_resident("logo:ser-bebop:bebop-logo:w600");
+        screen.render(&mut logo_canvas);
+        assert!(logo_canvas.commands().iter().any(|c| matches!(
+            c,
+            DrawCommand::Image { cache_key, .. } if cache_key == "logo:ser-bebop:bebop-logo:w600"
+        )));
+        assert!(!logo_canvas.commands().iter().any(|c| matches!(
+            c,
+            DrawCommand::Text { text, style, .. }
+                if text == "Cowboy Bebop" && (style.size_px - TypographyScale::TV_1080P.hero_title_px).abs() < 0.1
+        )));
+
+        // Navigate down to More Like This and verify scroll/animation tracking + shelf artwork requests.
+        let mut scroll_actions = Vec::new();
+        for _ in 0..5 {
+            let _ = screen.handle_input(&key_down(KeyCode::Down));
+        }
+        assert_eq!(screen.focused_zone(), DetailFocusZone::Similar);
+        assert!(screen.is_scrolling());
+        assert!(screen.is_animating());
+
+        for _ in 0..40 {
+            scroll_actions.extend(screen.tick(0.05));
+        }
+        assert!(!screen.is_scrolling());
+        assert!(!screen.is_animating());
+        let all_actions: Vec<&AppAction> = actions.iter().chain(scroll_actions.iter()).collect();
+        assert!(all_actions.iter().any(|a| matches!(
+            a,
+            AppAction::RequestImage {
+                cache_key,
+                item_id,
+                image_type: ImageType::Primary,
+                tag: Some(tag),
+                max_width: 360,
+                ..
+            } if cache_key == "item:person-1:Primary:cast-tag-1:w360"
+                && item_id == "person-1"
+                && tag == "cast-tag-1"
+        )));
+        assert!(all_actions.iter().any(|a| matches!(
+            a,
+            AppAction::RequestImage {
+                cache_key,
+                item_id,
+                image_type: ImageType::Primary,
+                tag: Some(tag),
+                max_width: 360,
+                ..
+            } if cache_key == "item:ser-cham:Primary:cham-series-poster:w360"
+                && item_id == "ser-cham"
+                && tag == "cham-series-poster"
+        )));
+
+        let mut shelf_canvas = DrawCommandList::new();
+        shelf_canvas.mark_texture_resident("item:person-1:Primary:cast-tag-1:w360");
+        shelf_canvas.mark_texture_resident("item:ser-cham:Primary:cham-series-poster:w360");
+        screen.render(&mut shelf_canvas);
+        let cast_img_pos = shelf_canvas
+            .commands()
+            .iter()
+            .position(|c| matches!(c, DrawCommand::Image { cache_key, .. } if cache_key == "item:person-1:Primary:cast-tag-1:w360"))
+            .expect("cast image drawn");
+        let sim_img_pos = shelf_canvas
+            .commands()
+            .iter()
+            .position(|c| matches!(c, DrawCommand::Image { cache_key, .. } if cache_key == "item:ser-cham:Primary:cham-series-poster:w360"))
+            .expect("similar image drawn");
+        let cast_lbl_pos = shelf_canvas
+            .commands()
+            .iter()
+            .position(
+                |c| matches!(c, DrawCommand::Text { text, .. } if text == "Shinichiro Watanabe"),
+            )
+            .expect("cast label drawn");
+        assert!(sim_img_pos < cast_lbl_pos && cast_img_pos < cast_lbl_pos);
     }
 }

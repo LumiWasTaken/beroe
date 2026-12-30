@@ -11,10 +11,11 @@ use super::header::{
     HEADER_SIDE_PADDING,
 };
 use super::keyboard::{
-    compute_safe_zone_scroll_x, ease_out_cubic, exp_smooth, paint_media_card, paint_tv_button,
-    step_focus_progress, FontWeight, KeyboardEvent, KeyboardPurpose, MediaCardSpec,
-    OnScreenKeyboard, QuadStyle, RequestedImageTracker, ScreenCanvas, TextAlign, TextStyle,
-    TvColors, UiColor, UiRect, LOGICAL_HEIGHT, LOGICAL_WIDTH,
+    compute_safe_zone_scroll_x, ease_out_cubic, exp_smooth, paint_media_card_layer,
+    paint_media_card_pass, step_focus_progress, CardPass, FontWeight, KeyboardEvent,
+    KeyboardPurpose, MediaCardLayer, MediaCardSpec, OnScreenKeyboard, QuadStyle,
+    RequestedImageTracker, ScreenCanvas, TextAlign, TextStyle, TvColors, UiColor, UiRect,
+    LOGICAL_HEIGHT, LOGICAL_WIDTH,
 };
 
 pub const SEARCH_DEBOUNCE_SEC: f32 = 0.30;
@@ -61,7 +62,7 @@ impl SearchShelfCategory {
     pub const fn title(&self) -> &'static str {
         match self {
             Self::Movies => "Movies",
-            Self::Series => "Series",
+            Self::Series => "Shows",
             Self::Episodes => "Episodes",
             Self::People => "People",
             Self::Collections => "Collections",
@@ -74,6 +75,10 @@ impl SearchShelfCategory {
             Self::Movies | Self::Series | Self::People | Self::Collections => CardAspect::Poster2x3,
         }
     }
+}
+
+fn non_empty_tag(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +193,7 @@ pub struct SearchScreen {
     caret_blink_sec: f32,
     pending_debounce_sec: Option<f32>,
     last_dispatched_query: String,
+    results_query: String,
     is_searching: bool,
     auto_focus_results_on_load: bool,
     suggestions: Vec<String>,
@@ -247,6 +253,7 @@ impl SearchScreen {
             caret_blink_sec: 0.0,
             pending_debounce_sec: None,
             last_dispatched_query: String::new(),
+            results_query: String::new(),
             is_searching: false,
             auto_focus_results_on_load: false,
             suggestions: Vec::new(),
@@ -337,6 +344,69 @@ impl SearchScreen {
             self.focus_zone,
             SearchFocusZone::Keyboard | SearchFocusZone::QueryBar
         )
+    }
+
+    #[inline]
+    pub fn is_scrolling(&self) -> bool {
+        (self.scroll_y - self.target_scroll_y).abs() > 0.25
+            || self
+                .shelves
+                .iter()
+                .any(|s| (s.scroll_x - s.target_scroll_x).abs() > 0.25)
+    }
+
+    pub fn is_animating(&self) -> bool {
+        let in_bar = self.focus_zone == SearchFocusZone::QueryBar;
+        let qb_tgt = if in_bar && !self.query_bar_clear_focused {
+            1.0
+        } else {
+            0.0
+        };
+        let clr_tgt = if in_bar && self.query_bar_clear_focused {
+            1.0
+        } else {
+            0.0
+        };
+
+        self.is_scrolling()
+            || self.pending_debounce_sec.is_some()
+            || self.pending_backdrop.is_some()
+            || self.backdrop_fade < 1.0
+            || self.is_text_input_active()
+            || self
+                .keyboard
+                .is_animating(self.focus_zone == SearchFocusZone::Keyboard)
+            || self
+                .header
+                .is_animating(self.focus_zone == SearchFocusZone::Header)
+            || (self.query_bar_focus_anim - qb_tgt).abs() > 0.005
+            || (self.clear_btn_focus_anim - clr_tgt).abs() > 0.005
+            || self
+                .suggestion_focus_progress
+                .iter()
+                .enumerate()
+                .any(|(i, &p)| {
+                    let tgt = if self.focus_zone == SearchFocusZone::Suggestions
+                        && i == self.focused_suggestion
+                    {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    (p - tgt).abs() > 0.005
+                })
+            || self.shelves.iter().enumerate().any(|(si, s)| {
+                let sf = self.focus_zone == SearchFocusZone::Results && si == self.focused_shelf;
+                s.card_focus_progress.iter().enumerate().any(|(ci, &p)| {
+                    let tgt = if sf && ci == s.focused_col { 1.0 } else { 0.0 };
+                    (p - tgt).abs() > 0.005
+                })
+            })
+    }
+
+    #[inline]
+    pub fn has_visual_activity(&self) -> bool {
+        self.is_animating()
     }
 
     pub fn clear_requested_images(&mut self) {
@@ -454,6 +524,7 @@ impl SearchScreen {
             self.query_bar_clear_focused = false;
             self.pending_debounce_sec = None;
             self.last_dispatched_query.clear();
+            self.results_query.clear();
             self.is_searching = false;
             self.results = SearchResults::default();
             self.shelves.clear();
@@ -527,9 +598,14 @@ impl SearchScreen {
                 } else if !unicode_case_eq(incoming, self.keyboard.text().trim()) {
                     return Vec::new();
                 }
+                let preserve_positions = unicode_case_eq(&self.results_query, incoming);
+                self.results_query = incoming.to_string();
                 self.is_searching = false;
                 self.results = results.clone();
-                self.rebuild_shelves();
+                if !preserve_positions {
+                    self.focused_shelf = 0;
+                }
+                self.rebuild_shelves(preserve_positions);
                 if std::mem::take(&mut self.auto_focus_results_on_load) {
                     let _ = self.enter_results_from_keyboard();
                 }
@@ -552,6 +628,7 @@ impl SearchScreen {
                     &mut self.results.movies,
                     &mut self.results.series,
                     &mut self.results.episodes,
+                    &mut self.results.people,
                     &mut self.results.collections,
                 ] {
                     list.iter_mut()
@@ -575,12 +652,15 @@ impl SearchScreen {
         self.collect_visible_image_requests()
     }
 
-    fn rebuild_shelves(&mut self) {
-        let previous: HashMap<SearchShelfCategory, (usize, f32, f32)> = self
-            .shelves
-            .iter()
-            .map(|s| (s.category, (s.focused_col, s.scroll_x, s.target_scroll_x)))
-            .collect();
+    fn rebuild_shelves(&mut self, preserve_positions: bool) {
+        let previous: HashMap<SearchShelfCategory, (usize, f32, f32)> = if preserve_positions {
+            self.shelves
+                .iter()
+                .map(|s| (s.category, (s.focused_col, s.scroll_x, s.target_scroll_x)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
 
         let groups: [(SearchShelfCategory, &[MediaItem]); 5] = [
             (SearchShelfCategory::Movies, &self.results.movies),
@@ -768,41 +848,39 @@ impl SearchScreen {
 
     fn item_card_artwork(
         item: &MediaItem,
-        aspect: CardAspect,
+        category: SearchShelfCategory,
     ) -> Option<(String, String, ImageType, String, u32)> {
-        match aspect {
-            CardAspect::Thumb16x9 => {
+        match category {
+            SearchShelfCategory::Episodes => {
                 let (id, img_type, tag) = item.best_landscape_source()?;
-                (!tag.is_empty()).then(|| {
-                    (
-                        format!("item:{id}:{}:{tag}:w480", img_type.as_path_segment()),
-                        id.to_string(),
-                        img_type,
-                        tag.to_string(),
-                        480,
-                    )
-                })
-            }
-            CardAspect::Poster2x3 | CardAspect::Square1x1 => {
-                if let Some(tag) = item.primary_image_tag.as_deref().filter(|t| !t.is_empty()) {
-                    return Some((
-                        format!("item:{}:Primary:{tag}:w360", item.id),
-                        item.id.clone(),
-                        ImageType::Primary,
-                        tag.to_string(),
-                        360,
-                    ));
-                }
-                let sid = item.series_id.as_deref()?;
-                let stag = item
-                    .series_primary_image_tag
-                    .as_deref()
-                    .filter(|t| !t.is_empty())?;
                 Some((
-                    format!("item:{sid}:Primary:{stag}:w360"),
-                    sid.to_string(),
+                    format!("item:{id}:{}:{tag}:w480", img_type.as_path_segment()),
+                    id.to_string(),
+                    img_type,
+                    tag.to_string(),
+                    480,
+                ))
+            }
+            SearchShelfCategory::People => {
+                let id = non_empty_tag(Some(item.id.as_str()))?;
+                let tag = non_empty_tag(item.primary_image_tag.as_deref())?;
+                Some((
+                    format!("item:{id}:Primary:{tag}:w360"),
+                    id.to_string(),
                     ImageType::Primary,
-                    stag.to_string(),
+                    tag.to_string(),
+                    360,
+                ))
+            }
+            SearchShelfCategory::Movies
+            | SearchShelfCategory::Series
+            | SearchShelfCategory::Collections => {
+                let (id, img_type, tag) = item.best_poster_source()?;
+                Some((
+                    format!("item:{id}:{}:{tag}:w360", img_type.as_path_segment()),
+                    id.to_string(),
+                    img_type,
+                    tag.to_string(),
                     360,
                 ))
             }
@@ -811,6 +889,8 @@ impl SearchScreen {
 
     fn collect_visible_image_requests(&mut self) -> Vec<AppAction> {
         let mut actions = self.header.take_pending_image_requests();
+        let max_new = if self.is_scrolling() { 8usize } else { 24usize };
+
         if self.enable_backdrops {
             if let Some((ref key, ref item_id, ref tag)) = self.active_backdrop_source {
                 if self.requested_images.mark_if_new(key) {
@@ -825,31 +905,47 @@ impl SearchScreen {
                 }
             }
         }
-        for (s_idx, shelf) in self.shelves.iter().enumerate() {
-            let top = self.shelf_top_y(s_idx) - self.target_scroll_y;
-            if top + shelf.total_row_height() < -180.0 || top > LOGICAL_HEIGHT + 240.0 {
-                continue;
-            }
-            let (card_w, _) = shelf.card_dimensions();
-            for (c_idx, item) in shelf.items.iter().enumerate() {
-                let left = shelf.card_x(c_idx) - shelf.target_scroll_x;
-                if left + card_w < -200.0 || left > LOGICAL_WIDTH + 600.0 {
+
+        let min_sy = self.scroll_y.min(self.target_scroll_y);
+        let max_sy = self.scroll_y.max(self.target_scroll_y);
+
+        for preload in [false, true] {
+            let (pad_top, pad_bot, pad_left, pad_right) = if preload {
+                (180.0, 240.0, 200.0, 600.0)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            for (s_idx, shelf) in self.shelves.iter().enumerate() {
+                let abs_top = self.shelf_top_y(s_idx);
+                let abs_bot = abs_top + shelf.total_row_height();
+                if abs_bot < min_sy - pad_top || abs_top > max_sy + LOGICAL_HEIGHT + pad_bot {
                     continue;
                 }
-                if let Some((cache_key, item_id, image_type, tag, max_width)) =
-                    Self::item_card_artwork(item, shelf.category.aspect())
-                {
-                    if self.requested_images.mark_if_new(&cache_key) {
-                        actions.push(AppAction::RequestImage {
-                            cache_key,
-                            item_id,
-                            image_type,
-                            tag: Some(tag),
-                            max_width,
-                            max_height: None,
-                        });
-                        if actions.len() >= 8 {
-                            return actions;
+                let min_sx = shelf.scroll_x.min(shelf.target_scroll_x);
+                let max_sx = shelf.scroll_x.max(shelf.target_scroll_x);
+                let (card_w, _) = shelf.card_dimensions();
+                for (c_idx, item) in shelf.items.iter().enumerate() {
+                    let abs_left = shelf.card_x(c_idx);
+                    if abs_left + card_w < min_sx - pad_left
+                        || abs_left > max_sx + LOGICAL_WIDTH + pad_right
+                    {
+                        continue;
+                    }
+                    if let Some((cache_key, item_id, image_type, tag, max_width)) =
+                        Self::item_card_artwork(item, shelf.category)
+                    {
+                        if self.requested_images.mark_if_new(&cache_key) {
+                            actions.push(AppAction::RequestImage {
+                                cache_key,
+                                item_id,
+                                image_type,
+                                tag: Some(tag),
+                                max_width,
+                                max_height: None,
+                            });
+                            if actions.len() >= max_new {
+                                return actions;
+                            }
                         }
                     }
                 }
@@ -1083,9 +1179,18 @@ impl SearchScreen {
                 self.target_scroll_y = 0.0;
             }
             KeyboardEvent::FocusExitedBottom => {
-                if !self.enter_results_from_keyboard() && self.is_showing_suggestions() {
-                    self.focus_zone = SearchFocusZone::Suggestions;
-                    self.focused_suggestion = 0;
+                if !self.enter_results_from_keyboard() {
+                    if self.is_showing_suggestions() {
+                        self.focus_zone = SearchFocusZone::Suggestions;
+                        self.focused_suggestion = 0;
+                    } else if !self.keyboard.text().trim().is_empty() {
+                        if self.pending_debounce_sec.is_some() {
+                            res.actions.extend(self.flush_search_now());
+                        }
+                        if self.is_searching {
+                            self.auto_focus_results_on_load = true;
+                        }
+                    }
                 }
             }
             KeyboardEvent::Cancelled => res.signal = Some(SearchNavSignal::NavigateBack),
@@ -1117,6 +1222,10 @@ impl SearchScreen {
         if self.focus_zone != SearchFocusZone::Keyboard
             && matches!(event, InputEvent::TextInput { .. })
         {
+            if self.focus_zone != SearchFocusZone::QueryBar {
+                self.focus_zone = SearchFocusZone::Keyboard;
+                self.target_scroll_y = 0.0;
+            }
             let outcome = self.keyboard.handle_input(event);
             return self.handle_keyboard_outcome(outcome);
         }
@@ -1155,6 +1264,16 @@ impl SearchScreen {
                     let max_sy = (self.total_content_height() - LOGICAL_HEIGHT).max(0.0);
                     self.target_scroll_y =
                         (self.target_scroll_y - delta_y * 140.0).clamp(0.0, max_sy);
+                    if self.target_scroll_y > KEYBOARD_Y + KEYBOARD_HEIGHT * 0.6
+                        && matches!(
+                            self.focus_zone,
+                            SearchFocusZone::Header
+                                | SearchFocusZone::QueryBar
+                                | SearchFocusZone::Keyboard
+                        )
+                    {
+                        self.focus_zone = SearchFocusZone::Results;
+                    }
                 }
                 return SearchInputResult {
                     actions: self.collect_visible_image_requests(),
@@ -1292,9 +1411,15 @@ impl SearchScreen {
                     self.target_scroll_y = 0.0;
                 }
                 KeyCode::Down => {
+                    let target_x = if self.query_bar_clear_focused {
+                        Self::clear_button_rect_at(self.scroll_y).center().0
+                    } else {
+                        LOGICAL_WIDTH * 0.5
+                    };
+                    self.query_bar_clear_focused = false;
                     self.focus_zone = SearchFocusZone::Keyboard;
                     self.target_scroll_y = 0.0;
-                    self.focus_keyboard_row_near_x(0, LOGICAL_WIDTH * 0.5);
+                    self.focus_keyboard_row_near_x(0, target_x);
                 }
                 KeyCode::Right if !self.keyboard.text().is_empty() => {
                     self.query_bar_clear_focused = true;
@@ -1323,6 +1448,8 @@ impl SearchScreen {
         let mut res = SearchInputResult::default();
         if let InputEvent::KeyDown { key, .. } = event {
             if matches!(key, KeyCode::Backspace | KeyCode::Delete) || key.digit_value().is_some() {
+                self.focus_zone = SearchFocusZone::Keyboard;
+                self.target_scroll_y = 0.0;
                 let out = self.keyboard.handle_input(event);
                 return self.handle_keyboard_outcome(out);
             }
@@ -1406,13 +1533,28 @@ impl SearchScreen {
         res
     }
 
+    fn primary_label_for_item(category: SearchShelfCategory, item: &MediaItem) -> &str {
+        if category == SearchShelfCategory::Episodes {
+            if let Some(series) = non_empty_tag(item.series_name.as_deref()) {
+                return series;
+            }
+        }
+        &item.name
+    }
+
     fn secondary_label_for_item(category: SearchShelfCategory, item: &MediaItem) -> Option<String> {
         match category {
-            SearchShelfCategory::Episodes => match (item.episode_code(), item.name.as_str()) {
-                (Some(code), name) if !name.is_empty() => Some(format!("{code} - {name}")),
-                (Some(code), _) => Some(code),
-                _ => item.production_year.map(|y| y.to_string()),
-            },
+            SearchShelfCategory::Episodes => {
+                let ep_code = item.episode_code();
+                let ep_title = item.name.trim();
+                let has_series = non_empty_tag(item.series_name.as_deref()).is_some();
+                match (ep_code, ep_title) {
+                    (Some(code), name) if !name.is_empty() => Some(format!("{code} - {name}")),
+                    (Some(code), _) => Some(code),
+                    (None, name) if has_series && !name.is_empty() => Some(name.to_string()),
+                    _ => item.production_year.map(|y| y.to_string()),
+                }
+            }
             SearchShelfCategory::Series => match (item.production_year, item.status.as_deref()) {
                 (Some(y), Some("Continuing")) => Some(format!("{y} - Present")),
                 (Some(y), _) => Some(y.to_string()),
@@ -1421,13 +1563,65 @@ impl SearchScreen {
             SearchShelfCategory::People => item
                 .original_title
                 .as_deref()
-                .filter(|t| !t.is_empty() && *t != item.name)
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && *t != item.name.trim())
                 .map(str::to_string),
             SearchShelfCategory::Movies | SearchShelfCategory::Collections => item
                 .production_year
                 .map(|y| y.to_string())
                 .or_else(|| item.formatted_runtime()),
         }
+    }
+
+    fn visible_query_window<'a>(
+        canvas: &dyn ScreenCanvas,
+        query: &'a str,
+        cursor_chars: usize,
+        max_w: f32,
+    ) -> (&'a str, f32) {
+        if query.is_empty() {
+            return ("", 0.0);
+        }
+        let full_w = canvas.measure_text(query, 22.0, FontWeight::Medium);
+        let char_offsets: Vec<usize> = query
+            .char_indices()
+            .map(|(b, _)| b)
+            .chain(std::iter::once(query.len()))
+            .collect();
+        let total_chars = char_offsets.len().saturating_sub(1);
+        let cursor = cursor_chars.min(total_chars);
+
+        if full_w <= max_w {
+            let prefix = &query[..char_offsets[cursor]];
+            let dx = canvas
+                .measure_text(prefix, 22.0, FontWeight::Medium)
+                .min(max_w);
+            return (query, dx);
+        }
+
+        let mut start_c = cursor;
+        while start_c > 0 {
+            let candidate = &query[char_offsets[start_c - 1]..char_offsets[cursor]];
+            if canvas.measure_text(candidate, 22.0, FontWeight::Medium) > max_w {
+                break;
+            }
+            start_c -= 1;
+        }
+        let mut end_c = cursor;
+        while end_c < total_chars {
+            let candidate = &query[char_offsets[start_c]..char_offsets[end_c + 1]];
+            if canvas.measure_text(candidate, 22.0, FontWeight::Medium) > max_w {
+                break;
+            }
+            end_c += 1;
+        }
+
+        let slice = &query[char_offsets[start_c]..char_offsets[end_c]];
+        let caret_prefix = &query[char_offsets[start_c]..char_offsets[cursor]];
+        let caret_dx = canvas
+            .measure_text(caret_prefix, 22.0, FontWeight::Medium)
+            .min(max_w);
+        (slice, caret_dx)
     }
 
     fn render_query_bar(&self, canvas: &mut dyn ScreenCanvas) {
@@ -1476,6 +1670,38 @@ impl SearchScreen {
         let text_x = bar.x + 60.0;
         let max_text_w =
             (bar.w - 60.0 - if query_str.is_empty() { 180.0 } else { 290.0 }).max(160.0);
+        let (visible_query, caret_dx) = Self::visible_query_window(
+            canvas,
+            query_str,
+            self.keyboard.cursor_char_index(),
+            max_text_w,
+        );
+
+        if (kb_active
+            || (self.focus_zone == SearchFocusZone::QueryBar && !self.query_bar_clear_focused))
+            && self.caret_blink_sec < 0.58
+        {
+            canvas.draw_quad(
+                UiRect::new(text_x + caret_dx + 1.5, bar.y + 15.0, 2.5, 34.0),
+                QuadStyle::solid(TvColors::ACCENT, 1.2),
+            );
+        }
+
+        let clear_btn_spec = if !query_str.is_empty() {
+            let clear_rect = Self::clear_button_rect_at(self.scroll_y);
+            let clear_eased = ease_out_cubic(self.clear_btn_focus_anim);
+            let draw_rect = clear_rect.scaled_from_center(1.0 + 0.03 * clear_eased);
+            let fill = TvColors::BG_RAISED_BUTTON.lerp(TvColors::ACCENT, clear_eased);
+            canvas.draw_quad(
+                draw_rect,
+                QuadStyle::solid(fill, 6.0)
+                    .with_shadow(6.0 * clear_eased, TvColors::ACCENT.with_alpha(0.25)),
+            );
+            Some((clear_rect, draw_rect, clear_eased))
+        } else {
+            None
+        };
+
         if query_str.is_empty() {
             canvas.draw_text(
                 (text_x, bar.y + 18.0),
@@ -1486,44 +1712,35 @@ impl SearchScreen {
         } else {
             canvas.draw_text(
                 (text_x, bar.y + 18.0),
-                query_str,
-                TextStyle::new(22.0, TvColors::TEXT_PRIMARY, FontWeight::Medium)
-                    .with_max_width(max_text_w),
+                visible_query,
+                TextStyle::new(22.0, TvColors::TEXT_PRIMARY, FontWeight::Medium),
             );
         }
 
-        if (kb_active
-            || (self.focus_zone == SearchFocusZone::QueryBar && !self.query_bar_clear_focused))
-            && self.caret_blink_sec < 0.58
-        {
-            let prefix: String = query_str
-                .chars()
-                .take(self.keyboard.cursor_char_index())
-                .collect();
-            let caret_dx = canvas
-                .measure_text(&prefix, 22.0, FontWeight::Medium)
-                .min(max_text_w);
-            canvas.draw_quad(
-                UiRect::new(text_x + caret_dx + 1.5, bar.y + 15.0, 2.5, 34.0),
-                QuadStyle::solid(TvColors::ACCENT, 1.2),
-            );
-        }
-
-        let total_hits: usize = self.shelves.iter().map(|s| s.items.len()).sum();
-        let status_right_x = if query_str.is_empty() {
-            bar.right() - 24.0
-        } else {
-            let clear_rect = Self::clear_button_rect_at(self.scroll_y);
-            paint_tv_button(
-                canvas,
-                clear_rect,
+        let status_right_x = if let Some((clear_rect, draw_rect, clear_eased)) = clear_btn_spec {
+            let fg = TvColors::TEXT_PRIMARY.lerp(TvColors::ACCENT_CONTRAST, clear_eased);
+            let (cx, cy) = draw_rect.center();
+            canvas.draw_text(
+                (cx, cy - 11.5),
                 "Clear",
-                self.clear_btn_focus_anim,
-                false,
-                6.0,
+                TextStyle::new(
+                    18.0,
+                    fg,
+                    if clear_eased > 0.4 {
+                        FontWeight::Bold
+                    } else {
+                        FontWeight::Medium
+                    },
+                )
+                .with_align(TextAlign::Center)
+                .with_max_width((draw_rect.w - 24.0).max(24.0)),
             );
             clear_rect.x - 18.0
+        } else {
+            bar.right() - 24.0
         };
+
+        let total_hits: usize = self.shelves.iter().map(|s| s.items.len()).sum();
         if self.is_searching() {
             canvas.draw_text(
                 (status_right_x, bar.y + 20.0),
@@ -1562,13 +1779,7 @@ impl SearchScreen {
                 );
                 return;
             }
-            canvas.draw_text(
-                (LOGICAL_WIDTH * 0.5, top_y + 6.0),
-                "Search Suggestions",
-                TextStyle::new(25.0, TvColors::TEXT_PRIMARY, FontWeight::Bold)
-                    .with_align(TextAlign::Center),
-            );
-            for (idx, suggestion) in self.suggestions.iter().enumerate() {
+            for idx in 0..self.suggestions.len() {
                 let pill = self.suggestion_pill_rect(idx);
                 if pill.y > LOGICAL_HEIGHT {
                     break;
@@ -1586,6 +1797,24 @@ impl SearchScreen {
                             .with_shadow(8.0 * eased, TvColors::ACCENT.with_alpha(0.30 * eased)),
                     );
                 }
+            }
+            canvas.draw_text(
+                (LOGICAL_WIDTH * 0.5, top_y + 6.0),
+                "Search Suggestions",
+                TextStyle::new(25.0, TvColors::TEXT_PRIMARY, FontWeight::Bold)
+                    .with_align(TextAlign::Center),
+            );
+            for (idx, suggestion) in self.suggestions.iter().enumerate() {
+                let pill = self.suggestion_pill_rect(idx);
+                if pill.y > LOGICAL_HEIGHT {
+                    break;
+                }
+                let eased = ease_out_cubic(
+                    self.suggestion_focus_progress
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(0.0),
+                );
                 let (cx, cy) = pill.center();
                 canvas.draw_text(
                     (cx, cy - 12.0),
@@ -1619,92 +1848,47 @@ impl SearchScreen {
         }
     }
 
-    fn render_shelf_card(
-        &self,
-        canvas: &mut dyn ScreenCanvas,
-        category: SearchShelfCategory,
-        item: &MediaItem,
-        image_rect: UiRect,
-        focus_progress: f32,
-    ) {
-        let aspect = category.aspect();
-        let artwork_key = Self::item_card_artwork(item, aspect).map(|(k, _, _, _, _)| k);
-        let primary = if category == SearchShelfCategory::Episodes {
-            item.series_name
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&item.name)
-        } else {
-            &item.name
-        };
-        let secondary = Self::secondary_label_for_item(category, item);
-
-        paint_media_card(
-            canvas,
-            &MediaCardSpec {
-                image_rect,
-                aspect,
-                image_cache_key: artwork_key.as_deref(),
-                fallback_seed: &item.id,
-                primary_text: primary,
-                secondary_text: secondary.as_deref(),
-                progress_ratio: item.progress_ratio(),
-                played: item.user_data.played && category != SearchShelfCategory::People,
-                unplayed_count: (category == SearchShelfCategory::Series)
-                    .then_some(item.user_data.unplayed_item_count)
-                    .flatten(),
-                focus_progress,
-                overlay_center_label: false,
-            },
-        );
-
-        if category == SearchShelfCategory::People && artwork_key.is_none() {
-            let scaled = image_rect.scaled_from_center(1.0 + 0.07 * ease_out_cubic(focus_progress));
-            let (cx, cy) = scaled.center();
-            let avatar_rect = UiRect::new(cx - 42.0, cy - 118.0, 84.0, 84.0);
-            canvas.draw_quad(
-                avatar_rect,
-                QuadStyle::solid(TvColors::BG_CANVAS.with_alpha(0.45), 42.0)
-                    .with_border(2.0, TvColors::TEXT_PRIMARY.with_alpha(0.35)),
-            );
-            let initials: String = item
-                .name
-                .split_whitespace()
-                .filter_map(|p| p.chars().next())
-                .take(2)
-                .flat_map(char::to_uppercase)
-                .collect();
-            let badge_txt = if initials.is_empty() { "?" } else { &initials };
-            canvas.draw_text(
-                (cx, avatar_rect.center().1 - 15.0),
-                badge_txt,
-                TextStyle::new(26.0, TvColors::TEXT_PRIMARY, FontWeight::Bold)
-                    .with_align(TextAlign::Center),
-            );
-        }
-    }
-
     pub fn render(&self, canvas: &mut dyn ScreenCanvas) {
         let full_screen = UiRect::new(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT);
         canvas.draw_quad(full_screen, QuadStyle::solid(TvColors::BG_CANVAS, 0.0));
 
         if self.enable_backdrops {
+            let scrim_keep = 1.0 - f32::from(TvColors::BACKDROP_SCRIM.a) / 255.0;
             let mut any_drawn = false;
-            if let Some(prev) = &self.prev_backdrop_key {
-                any_drawn |= canvas.draw_image(full_screen, prev, 0.0, 1.0 - self.backdrop_fade);
-            }
-            if let Some(curr) = &self.active_backdrop_key {
-                any_drawn |=
-                    canvas.draw_image(full_screen, curr, 0.0, ease_out_cubic(self.backdrop_fade));
+            if self.prev_backdrop_key.is_none() && self.backdrop_fade >= 0.999 {
+                if let Some(curr) = &self.active_backdrop_key {
+                    any_drawn |= canvas.draw_image_tinted(
+                        full_screen,
+                        curr,
+                        0.0,
+                        UiColor::rgba(38, 38, 38, 255),
+                    );
+                }
+            } else {
+                if let Some(prev) = &self.prev_backdrop_key {
+                    any_drawn |= canvas.draw_image(
+                        full_screen,
+                        prev,
+                        0.0,
+                        (1.0 - self.backdrop_fade) * scrim_keep,
+                    );
+                }
+                if let Some(curr) = &self.active_backdrop_key {
+                    any_drawn |= canvas.draw_image(
+                        full_screen,
+                        curr,
+                        0.0,
+                        ease_out_cubic(self.backdrop_fade) * scrim_keep,
+                    );
+                }
             }
             if any_drawn {
-                canvas.draw_quad(full_screen, QuadStyle::solid(TvColors::BACKDROP_SCRIM, 0.0));
                 canvas.draw_gradient(
                     UiRect::new(
                         0.0,
-                        LOGICAL_HEIGHT * 0.45,
-                        LOGICAL_WIDTH,
                         LOGICAL_HEIGHT * 0.55,
+                        LOGICAL_WIDTH,
+                        LOGICAL_HEIGHT * 0.45,
                     ),
                     UiColor::TRANSPARENT,
                     TvColors::BG_CANVAS,
@@ -1724,51 +1908,185 @@ impl SearchScreen {
         if self.shelves.is_empty() {
             self.render_empty_or_suggestions(canvas);
         } else {
+            let mut shelf_headings: Vec<(f32, &'static str)> =
+                Vec::with_capacity(self.shelves.len());
+            let mut visible_cards: Vec<(usize, usize, UiRect, f32)> = Vec::with_capacity(24);
+
             for (s_idx, shelf) in self.shelves.iter().enumerate() {
                 let row_top = self.shelf_top_y(s_idx) - self.scroll_y;
                 if row_top + shelf.total_row_height() < -40.0 || row_top > LOGICAL_HEIGHT + 40.0 {
                     continue;
                 }
-                canvas.draw_text(
-                    (HEADER_SIDE_PADDING, row_top + 6.0),
-                    shelf.category.title(),
-                    TextStyle::new(26.0, TvColors::TEXT_PRIMARY, FontWeight::Bold),
-                );
+                shelf_headings.push((row_top, shelf.category.title()));
                 let (card_w, card_h) = shelf.card_dimensions();
                 let cards_y = row_top + 42.0 + SEARCH_SCALE_PAD_Y;
 
-                let mut deferred_focused: Option<usize> = None;
-                for (c_idx, item) in shelf.items.iter().enumerate() {
+                let mut deferred_focused: Option<(usize, UiRect, f32)> = None;
+                for c_idx in 0..shelf.items.len() {
                     let card_x = shelf.card_x(c_idx) - shelf.scroll_x;
                     if card_x + card_w < -60.0 || card_x > LOGICAL_WIDTH + 60.0 {
                         continue;
                     }
+                    let rect = UiRect::new(card_x, cards_y, card_w, card_h);
                     let f_prog = shelf.card_focus_progress.get(c_idx).copied().unwrap_or(0.0);
                     if f_prog > 0.01
                         && self.focus_zone == SearchFocusZone::Results
                         && s_idx == self.focused_shelf
                         && c_idx == shelf.focused_col
                     {
-                        deferred_focused = Some(c_idx);
+                        deferred_focused = Some((c_idx, rect, f_prog));
                         continue;
                     }
-                    self.render_shelf_card(
-                        canvas,
-                        shelf.category,
-                        item,
-                        UiRect::new(card_x, cards_y, card_w, card_h),
-                        f_prog,
+                    visible_cards.push((s_idx, c_idx, rect, f_prog));
+                }
+                if let Some((f_col, rect, f_prog)) = deferred_focused {
+                    visible_cards.push((s_idx, f_col, rect, f_prog));
+                }
+            }
+
+            let artworks: Vec<Option<String>> = visible_cards
+                .iter()
+                .map(|&(s_idx, c_idx, _, _)| {
+                    let shelf = &self.shelves[s_idx];
+                    Self::item_card_artwork(&shelf.items[c_idx], shelf.category)
+                        .map(|(k, _, _, _, _)| k)
+                })
+                .collect();
+            let secondaries: Vec<Option<String>> = visible_cards
+                .iter()
+                .map(|&(s_idx, c_idx, _, _)| {
+                    let shelf = &self.shelves[s_idx];
+                    Self::secondary_label_for_item(shelf.category, &shelf.items[c_idx])
+                })
+                .collect();
+
+            // Pass 1A: SDF card backing surfaces across all visible shelves.
+            for (pos, &(s_idx, c_idx, rect, f_prog)) in visible_cards.iter().enumerate() {
+                let shelf = &self.shelves[s_idx];
+                let item = &shelf.items[c_idx];
+                let spec = MediaCardSpec {
+                    image_rect: rect,
+                    aspect: shelf.category.aspect(),
+                    image_cache_key: artworks[pos].as_deref(),
+                    fallback_seed: &item.id,
+                    primary_text: Self::primary_label_for_item(shelf.category, item),
+                    secondary_text: secondaries[pos].as_deref(),
+                    progress_ratio: item.progress_ratio(),
+                    played: item.user_data.played && shelf.category != SearchShelfCategory::People,
+                    unplayed_count: (shelf.category == SearchShelfCategory::Series)
+                        .then_some(item.user_data.unplayed_item_count)
+                        .flatten(),
+                    focus_progress: f_prog,
+                    overlay_center_label: false,
+                };
+                paint_media_card_pass(canvas, &spec, CardPass::FallbackSurface);
+            }
+
+            // Pass 1B: Resident poster and thumb quads across all visible shelves.
+            for (pos, &(s_idx, c_idx, rect, f_prog)) in visible_cards.iter().enumerate() {
+                if artworks[pos].is_none() {
+                    continue;
+                }
+                let shelf = &self.shelves[s_idx];
+                let item = &shelf.items[c_idx];
+                let spec = MediaCardSpec {
+                    image_rect: rect,
+                    aspect: shelf.category.aspect(),
+                    image_cache_key: artworks[pos].as_deref(),
+                    fallback_seed: &item.id,
+                    primary_text: Self::primary_label_for_item(shelf.category, item),
+                    secondary_text: secondaries[pos].as_deref(),
+                    progress_ratio: 0.0,
+                    played: false,
+                    unplayed_count: None,
+                    focus_progress: f_prog,
+                    overlay_center_label: false,
+                };
+                paint_media_card_pass(canvas, &spec, CardPass::Poster);
+            }
+
+            // Pass 2: All SDF overlays, People placeholder circles, and focus rings.
+            for (pos, &(s_idx, c_idx, rect, f_prog)) in visible_cards.iter().enumerate() {
+                let shelf = &self.shelves[s_idx];
+                let item = &shelf.items[c_idx];
+                let resident = artworks[pos]
+                    .as_deref()
+                    .is_some_and(|k| !k.is_empty() && canvas.is_image_resident(k));
+                if shelf.category == SearchShelfCategory::People && !resident {
+                    let scaled = rect.scaled_from_center(1.0 + 0.07 * ease_out_cubic(f_prog));
+                    let (cx, cy) = scaled.center();
+                    let avatar_rect = UiRect::new(cx - 42.0, cy - 118.0, 84.0, 84.0);
+                    canvas.draw_quad(
+                        avatar_rect,
+                        QuadStyle::solid(TvColors::BG_CANVAS.with_alpha(0.45), 42.0)
+                            .with_border(2.0, TvColors::TEXT_PRIMARY.with_alpha(0.35)),
                     );
                 }
-                if let Some(f_col) = deferred_focused {
-                    let card_x = shelf.card_x(f_col) - shelf.scroll_x;
-                    let f_prog = shelf.card_focus_progress.get(f_col).copied().unwrap_or(1.0);
-                    self.render_shelf_card(
-                        canvas,
-                        shelf.category,
-                        &shelf.items[f_col],
-                        UiRect::new(card_x, cards_y, card_w, card_h),
-                        f_prog,
+                let spec = MediaCardSpec {
+                    image_rect: rect,
+                    aspect: shelf.category.aspect(),
+                    image_cache_key: artworks[pos].as_deref(),
+                    fallback_seed: &item.id,
+                    primary_text: Self::primary_label_for_item(shelf.category, item),
+                    secondary_text: secondaries[pos].as_deref(),
+                    progress_ratio: item.progress_ratio(),
+                    played: item.user_data.played && shelf.category != SearchShelfCategory::People,
+                    unplayed_count: (shelf.category == SearchShelfCategory::Series)
+                        .then_some(item.user_data.unplayed_item_count)
+                        .flatten(),
+                    focus_progress: f_prog,
+                    overlay_center_label: false,
+                };
+                paint_media_card_layer(canvas, &spec, MediaCardLayer::ChromeAndBadges);
+            }
+
+            // Pass 3: Single glyph-atlas batch for shelf headings, badges, initials, and labels.
+            for &(row_top, heading) in &shelf_headings {
+                canvas.draw_text(
+                    (HEADER_SIDE_PADDING, row_top + 6.0),
+                    heading,
+                    TextStyle::new(26.0, TvColors::TEXT_PRIMARY, FontWeight::Bold),
+                );
+            }
+            for (pos, &(s_idx, c_idx, rect, f_prog)) in visible_cards.iter().enumerate() {
+                let shelf = &self.shelves[s_idx];
+                let item = &shelf.items[c_idx];
+                let resident = artworks[pos]
+                    .as_deref()
+                    .is_some_and(|k| !k.is_empty() && canvas.is_image_resident(k));
+                let spec = MediaCardSpec {
+                    image_rect: rect,
+                    aspect: shelf.category.aspect(),
+                    image_cache_key: artworks[pos].as_deref(),
+                    fallback_seed: &item.id,
+                    primary_text: Self::primary_label_for_item(shelf.category, item),
+                    secondary_text: secondaries[pos].as_deref(),
+                    progress_ratio: item.progress_ratio(),
+                    played: item.user_data.played && shelf.category != SearchShelfCategory::People,
+                    unplayed_count: (shelf.category == SearchShelfCategory::Series)
+                        .then_some(item.user_data.unplayed_item_count)
+                        .flatten(),
+                    focus_progress: f_prog,
+                    overlay_center_label: false,
+                };
+                paint_media_card_layer(canvas, &spec, MediaCardLayer::Labels);
+                if shelf.category == SearchShelfCategory::People && !resident {
+                    let scaled = rect.scaled_from_center(1.0 + 0.07 * ease_out_cubic(f_prog));
+                    let (cx, cy) = scaled.center();
+                    let avatar_cy = cy - 118.0 + 42.0;
+                    let initials: String = item
+                        .name
+                        .split_whitespace()
+                        .filter_map(|p| p.chars().next())
+                        .take(2)
+                        .flat_map(char::to_uppercase)
+                        .collect();
+                    let badge_txt = if initials.is_empty() { "?" } else { &initials };
+                    canvas.draw_text(
+                        (cx, avatar_cy - 15.0),
+                        badge_txt,
+                        TextStyle::new(26.0, TvColors::TEXT_PRIMARY, FontWeight::Bold)
+                            .with_align(TextAlign::Center),
                     );
                 }
             }
@@ -2000,5 +2318,81 @@ mod tests {
             button: PointerButton::Back,
         });
         assert_eq!(b2.signal, Some(SearchNavSignal::NavigateBack));
+    }
+
+    #[test]
+    fn search_artwork_selection_shows_labels_and_batches_result_shelves() {
+        use super::super::keyboard::DrawCommand;
+
+        assert_eq!(SearchShelfCategory::Series.title(), "Shows");
+
+        let ova = MediaItem {
+            id: "ep-ova".to_string(),
+            name: "Special OVA".to_string(),
+            series_name: Some("Sci-Fi Saga".to_string()),
+            kind: MediaItemKind::Episode,
+            thumb_image_tag: Some("ep-thumb".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            SearchScreen::primary_label_for_item(SearchShelfCategory::Episodes, &ova),
+            "Sci-Fi Saga"
+        );
+        assert_eq!(
+            SearchScreen::secondary_label_for_item(SearchShelfCategory::Episodes, &ova).as_deref(),
+            Some("Special OVA")
+        );
+        let ep_art =
+            SearchScreen::item_card_artwork(&ova, SearchShelfCategory::Episodes).expect("ep art");
+        assert_eq!(ep_art.0, "item:ep-ova:Thumb:ep-thumb:w480");
+
+        let person = MediaItem {
+            id: "per-42".to_string(),
+            name: "Actor Name".to_string(),
+            kind: MediaItemKind::Person,
+            primary_image_tag: Some("photo-tag".to_string()),
+            series_id: Some("ignored-series".to_string()),
+            series_primary_image_tag: Some("ignored-tag".to_string()),
+            ..Default::default()
+        };
+        let per_art =
+            SearchScreen::item_card_artwork(&person, SearchShelfCategory::People).expect("photo");
+        assert_eq!(per_art.0, "item:per-42:Primary:photo-tag:w360");
+
+        let mut screen = SearchScreen::new();
+        let _ = screen.handle_input(&InputEvent::TextInput {
+            text: "Arr".to_string(),
+        });
+        assert!(screen.is_animating());
+        let dpad_flush = screen.handle_input(&key_down(KeyCode::Down));
+        let _ = screen.handle_input(&key_down(KeyCode::Down));
+        let _ = screen.handle_input(&key_down(KeyCode::Down));
+        let exit_bottom = screen.handle_input(&key_down(KeyCode::Down));
+        assert!(dpad_flush
+            .actions
+            .iter()
+            .chain(exit_bottom.actions.iter())
+            .any(|a| matches!(a, AppAction::Search { query } if query == "Arr")));
+
+        let _ = screen.apply_event(&CoreEvent::SearchResultsLoaded {
+            query: "Arr".to_string(),
+            results: sample_search_results(),
+        });
+        assert_eq!(screen.focus_zone(), SearchFocusZone::Results);
+
+        for _ in 0..30 {
+            let _ = screen.tick(0.05);
+        }
+        assert!(!screen.is_scrolling());
+
+        let mut recorder = DrawCommandList::new();
+        recorder.mark_texture_resident("item:mov-1:Primary:mtag:w360");
+        recorder.mark_texture_resident("item:ser-1:Primary:stag:w360");
+        recorder.mark_texture_resident("item:ep-1:Primary:etag:w480");
+        screen.render(&mut recorder);
+        assert!(recorder
+            .commands()
+            .iter()
+            .any(|c| matches!(c, DrawCommand::Text { text, .. } if text == "Shows")));
     }
 }

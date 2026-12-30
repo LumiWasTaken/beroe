@@ -40,16 +40,18 @@ pub enum TransportButton {
     Rewind = 0,
     PlayPause = 1,
     FastForward = 2,
-    AudioTrack = 3,
-    SubtitleTrack = 4,
-    PlaybackInfo = 5,
+    Chapters = 3,
+    AudioTrack = 4,
+    SubtitleTrack = 5,
+    PlaybackInfo = 6,
 }
 
 impl TransportButton {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Rewind,
         Self::PlayPause,
         Self::FastForward,
+        Self::Chapters,
         Self::AudioTrack,
         Self::SubtitleTrack,
         Self::PlaybackInfo,
@@ -70,6 +72,7 @@ pub enum OsdModal {
     None,
     AudioPicker,
     SubtitlePicker,
+    ChapterPicker,
 }
 
 pub fn format_hms(ms: u64) -> String {
@@ -96,8 +99,10 @@ pub struct PlayerOsd {
     active_modal: OsdModal,
     modal_index: usize,
     modal_scroll_row: usize,
+    modal_anim: f32,
     show_nerd_stats: bool,
     skip_pill_alpha: f32,
+    skip_pill_focus_anim: f32,
     last_skipped_segment_id: Option<String>,
     clock_hm: (u8, u8),
     clock_override: Option<(u8, u8)>,
@@ -131,8 +136,10 @@ impl PlayerOsd {
             active_modal: OsdModal::None,
             modal_index: 0,
             modal_scroll_row: 0,
+            modal_anim: 0.0,
             show_nerd_stats: false,
             skip_pill_alpha: 0.0,
+            skip_pill_focus_anim: 0.0,
             last_skipped_segment_id: None,
             clock_hm: current_24h_clock_hm(),
             clock_override: None,
@@ -225,6 +232,42 @@ impl PlayerOsd {
 
     pub const fn focused_target(&self) -> OsdFocusTarget {
         self.focus
+    }
+
+    pub const fn is_scrolling(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    pub fn is_animating(&self) -> bool {
+        let osd_tgt = if self.osd_visible { 1.0 } else { 0.0 };
+        let seg_tgt = if self.active_segment().is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        let modal_tgt = if self.active_modal != OsdModal::None {
+            1.0
+        } else {
+            0.0
+        };
+        let pill_focus_tgt =
+            if self.active_modal == OsdModal::None && self.focus == OsdFocusTarget::SkipPill {
+                1.0
+            } else {
+                0.0
+            };
+        (self.osd_alpha - osd_tgt).abs() > 0.005
+            || (self.skip_pill_alpha - seg_tgt).abs() > 0.005
+            || (self.modal_anim - modal_tgt).abs() > 0.005
+            || (self.skip_pill_focus_anim - pill_focus_tgt).abs() > 0.005
+            || self.is_buffering
+            || !self.is_paused
+    }
+
+    #[inline]
+    pub fn has_visual_activity(&self) -> bool {
+        self.is_animating()
     }
 
     pub fn set_position_ms(&mut self, position_ms: u64) {
@@ -351,7 +394,10 @@ impl PlayerOsd {
                     actions.push(skip);
                 }
             }
-            PlayerEvent::EndOfStream => actions.push(AppAction::PlaybackEnded),
+            PlayerEvent::EndOfStream => {
+                self.is_buffering = true;
+                actions.push(AppAction::PlaybackEnded);
+            }
             PlayerEvent::DecodeError { message, .. } | PlayerEvent::Error { message } => {
                 self.is_buffering = false;
                 actions.push(AppAction::PlaybackFailed {
@@ -385,11 +431,20 @@ impl PlayerOsd {
             }
         }
         self.osd_alpha = step_focus_progress(self.osd_alpha, self.osd_visible, dt);
+        self.modal_anim =
+            step_focus_progress(self.modal_anim, self.active_modal != OsdModal::None, dt);
         let has_seg = self.active_segment().is_some();
         if !has_seg && self.focus == OsdFocusTarget::SkipPill {
             self.focus = OsdFocusTarget::Transport(TransportButton::PlayPause);
         }
         self.skip_pill_alpha = step_focus_progress(self.skip_pill_alpha, has_seg, dt);
+        self.skip_pill_focus_anim = step_focus_progress(
+            self.skip_pill_focus_anim,
+            has_seg
+                && self.active_modal == OsdModal::None
+                && self.focus == OsdFocusTarget::SkipPill,
+            dt,
+        );
         actions
     }
 
@@ -671,6 +726,9 @@ impl PlayerOsd {
             OsdFocusTarget::Transport(TransportButton::FastForward) => {
                 out.actions.push(self.seek_step_action(true))
             }
+            OsdFocusTarget::Transport(TransportButton::Chapters) => {
+                self.open_modal(OsdModal::ChapterPicker)
+            }
             OsdFocusTarget::Transport(TransportButton::AudioTrack) => {
                 self.open_modal(OsdModal::AudioPicker)
             }
@@ -787,30 +845,33 @@ impl PlayerOsd {
             (size_px * TypographyScale::TV_1080P.line_height_multiplier).ceil(),
             LOGICAL_WIDTH * 0.82,
         );
-        let lines: Vec<String> = cues
+        let raw_lines: Vec<String> = cues
             .iter()
             .flat_map(|c| c.text.split('\n'))
             .map(strip_inline_subtitle_tags)
             .filter(|l| !l.is_empty())
             .collect();
-        if lines.is_empty() {
+        if raw_lines.is_empty() {
             return;
         }
 
-        let mut line_spans = Vec::with_capacity(lines.len());
-        let mut remaining_rows = MAX_SUBTITLE_LINES;
+        let mut wrapped_lines: Vec<String> = Vec::with_capacity(MAX_SUBTITLE_LINES);
         let mut widest = 0.0_f32;
-        for line in &lines {
-            if remaining_rows == 0 {
+        for line in &raw_lines {
+            if wrapped_lines.len() >= MAX_SUBTITLE_LINES {
                 break;
             }
-            let measured = canvas.measure_text(line, size_px, FontWeight::Medium);
-            widest = widest.max(measured.min(max_w));
-            let rows = ((measured / max_w.max(1.0)).ceil() as usize).clamp(1, remaining_rows);
-            line_spans.push((line.as_str(), rows));
-            remaining_rows -= rows;
+            wrap_subtitle_line(
+                canvas,
+                line,
+                size_px,
+                max_w,
+                MAX_SUBTITLE_LINES - wrapped_lines.len(),
+                &mut wrapped_lines,
+                &mut widest,
+            );
         }
-        let total_rows: usize = line_spans.iter().map(|(_, r)| *r).sum();
+        let total_rows = wrapped_lines.len();
         if total_rows == 0 {
             return;
         }
@@ -840,24 +901,30 @@ impl PlayerOsd {
 
         let [r, g, b, a] = app.text_color_rgba;
         let fg_a = f32::from(a) / 255.0;
-        let mut cursor_y = top_y;
-        for (line, rows) in line_spans {
-            let max_lines_for_entry = rows.max(MAX_SUBTITLE_LINES);
-            let base_style = TextStyle::new(size_px, UiColor::rgba(r, g, b, a), FontWeight::Medium)
-                .with_align(TextAlign::Center)
-                .with_max_width(max_w)
-                .with_max_lines(max_lines_for_entry);
-            if app.drop_shadow {
-                let mut stroke = base_style;
-                stroke.color = UiColor::rgba(0, 0, 0, 255).with_alpha(0.84 * fg_a);
+        let base_style = TextStyle::new(size_px, UiColor::rgba(r, g, b, a), FontWeight::Medium)
+            .with_align(TextAlign::Center)
+            .with_max_width(max_w)
+            .with_max_lines(MAX_SUBTITLE_LINES);
+
+        if app.drop_shadow {
+            let mut stroke = base_style;
+            stroke.color = UiColor::rgba(0, 0, 0, 255).with_alpha(0.84 * fg_a);
+            for (idx, line) in wrapped_lines.iter().enumerate() {
+                let cursor_y = top_y + idx as f32 * line_h;
                 for (ox, oy) in [(-1.6, 0.0), (1.6, 0.0), (0.0, -1.6), (0.0, 1.6)] {
                     canvas.draw_text((cx + ox, cursor_y + oy), line, stroke);
                 }
-                stroke.color = UiColor::rgba(0, 0, 0, 255).with_alpha(0.92 * fg_a);
+            }
+            stroke.color = UiColor::rgba(0, 0, 0, 255).with_alpha(0.92 * fg_a);
+            for (idx, line) in wrapped_lines.iter().enumerate() {
+                let cursor_y = top_y + idx as f32 * line_h;
                 canvas.draw_text((cx + 2.2, cursor_y + 2.4), line, stroke);
             }
+        }
+
+        for (idx, line) in wrapped_lines.iter().enumerate() {
+            let cursor_y = top_y + idx as f32 * line_h;
             canvas.draw_text((cx, cursor_y), line, base_style);
-            cursor_y += rows as f32 * line_h;
         }
     }
 
@@ -866,6 +933,7 @@ impl PlayerOsd {
             UiColor::rgba(16, 16, 16, 191).scale_alpha(alpha),
             UiColor::rgba(16, 16, 16, 0),
         );
+        // Pass 1: all SDF quads, gradients, progress track, and vector button icons.
         canvas.draw_gradient(
             UiRect::new(0.0, 0.0, LOGICAL_WIDTH, OSD_TOP_BAR_HEIGHT),
             peak,
@@ -896,6 +964,13 @@ impl PlayerOsd {
             back_rect.center(),
             icon_fg(back_focused, false).scale_alpha(alpha),
         );
+
+        let scrub_bubble = self.render_seekbar_quads(canvas, alpha);
+        for btn in TransportButton::ALL {
+            self.render_transport_button_quads(canvas, btn, alpha);
+        }
+
+        // Pass 2: all glyph-atlas text across top bar, seekbar, and transport buttons.
         canvas.draw_text(
             (back_rect.right() + 20.0, 44.0),
             &self.display_title(),
@@ -941,40 +1016,25 @@ impl PlayerOsd {
                 .with_align(TextAlign::Right),
             );
         }
-        self.render_seekbar(canvas, alpha);
+
+        self.render_seekbar_text(canvas, alpha, scrub_bubble);
         for btn in TransportButton::ALL {
-            self.render_transport_button(canvas, btn, alpha);
+            self.render_transport_button_text(canvas, btn, alpha);
         }
     }
 
-    fn render_seekbar(&self, canvas: &mut dyn ScreenCanvas, alpha: f32) {
+    fn render_seekbar_quads(
+        &self,
+        canvas: &mut dyn ScreenCanvas,
+        alpha: f32,
+    ) -> Option<(UiRect, String)> {
         let (shown_ms, dur_ms) = (
             self.scrub_preview_ms.unwrap_or(self.position_ms),
             self.duration_ms.unwrap_or(0),
         );
-        let (left_ts, track) = (format_hms(shown_ms), self.seekbar_track_rect());
+        let track = self.seekbar_track_rect();
         let seek_focused =
             self.active_modal == OsdModal::None && self.focus == OsdFocusTarget::Seekbar;
-        canvas.draw_text(
-            (OSD_SIDE_PADDING, track.y - 8.0),
-            &left_ts,
-            TextStyle::new(
-                18.0,
-                TvColors::TEXT_PRIMARY.scale_alpha(alpha),
-                FontWeight::Medium,
-            ),
-        );
-        canvas.draw_text(
-            (LOGICAL_WIDTH - OSD_SIDE_PADDING, track.y - 8.0),
-            &format_hms(dur_ms),
-            TextStyle::new(
-                18.0,
-                TvColors::TEXT_SECONDARY.scale_alpha(alpha),
-                FontWeight::Medium,
-            )
-            .with_align(TextAlign::Right),
-        );
-
         let bar_h = if seek_focused { 8.0 } else { 6.0 };
         let bar_rect = UiRect::new(track.x, track.center().1 - bar_h * 0.5, track.w, bar_h);
         canvas.draw_quad(
@@ -1037,11 +1097,13 @@ impl PlayerOsd {
             }
         }
         let (knob_x, knob_y) = (bar_rect.x + bar_rect.w * ratio, bar_rect.center().1);
+        let mut out_bubble = None;
         if seek_focused {
             canvas.draw_quad(
                 UiRect::new(knob_x - 16.0, knob_y - 16.0, 32.0, 32.0),
                 QuadStyle::solid(TvColors::ICON_HALO.scale_alpha(alpha), 16.0),
             );
+            let left_ts = format_hms(shown_ms);
             let label = self
                 .chapter_name_at(shown_ms)
                 .map_or_else(|| left_ts.clone(), |n| format!("{n}  ({left_ts})"));
@@ -1057,6 +1119,47 @@ impl PlayerOsd {
                 QuadStyle::solid(TvColors::BG_BUBBLE.scale_alpha(alpha), 6.0)
                     .with_border(1.0, TvColors::DIVIDER.scale_alpha(alpha)),
             );
+            out_bubble = Some((bubble, label));
+        }
+        let d = if seek_focused { 20.0 } else { 14.0 };
+        canvas.draw_quad(
+            UiRect::new(knob_x - d * 0.5, knob_y - d * 0.5, d, d),
+            QuadStyle::solid(TvColors::ACCENT.scale_alpha(alpha), d * 0.5),
+        );
+        out_bubble
+    }
+
+    fn render_seekbar_text(
+        &self,
+        canvas: &mut dyn ScreenCanvas,
+        alpha: f32,
+        scrub_bubble: Option<(UiRect, String)>,
+    ) {
+        let (shown_ms, dur_ms) = (
+            self.scrub_preview_ms.unwrap_or(self.position_ms),
+            self.duration_ms.unwrap_or(0),
+        );
+        let track = self.seekbar_track_rect();
+        canvas.draw_text(
+            (OSD_SIDE_PADDING, track.y - 8.0),
+            &format_hms(shown_ms),
+            TextStyle::new(
+                18.0,
+                TvColors::TEXT_PRIMARY.scale_alpha(alpha),
+                FontWeight::Medium,
+            ),
+        );
+        canvas.draw_text(
+            (LOGICAL_WIDTH - OSD_SIDE_PADDING, track.y - 8.0),
+            &format_hms(dur_ms),
+            TextStyle::new(
+                18.0,
+                TvColors::TEXT_SECONDARY.scale_alpha(alpha),
+                FontWeight::Medium,
+            )
+            .with_align(TextAlign::Right),
+        );
+        if let Some((bubble, label)) = scrub_bubble {
             canvas.draw_text(
                 (bubble.center().0, bubble.y + 6.0),
                 &label,
@@ -1066,17 +1169,12 @@ impl PlayerOsd {
                     FontWeight::Bold,
                 )
                 .with_align(TextAlign::Center)
-                .with_max_width(bw - 12.0),
+                .with_max_width(bubble.w - 12.0),
             );
         }
-        let d = if seek_focused { 20.0 } else { 14.0 };
-        canvas.draw_quad(
-            UiRect::new(knob_x - d * 0.5, knob_y - d * 0.5, d, d),
-            QuadStyle::solid(TvColors::ACCENT.scale_alpha(alpha), d * 0.5),
-        );
     }
 
-    fn render_transport_button(
+    fn render_transport_button_quads(
         &self,
         canvas: &mut dyn ScreenCanvas,
         btn: TransportButton,
@@ -1095,6 +1193,46 @@ impl PlayerOsd {
             }
             TransportButton::PlayPause => paint_pause_bars(canvas, (cx, cy), fg),
             TransportButton::FastForward => paint_double_chevron(canvas, (cx, cy), true, fg),
+            TransportButton::Chapters => {
+                for dy in [-6.5_f32, 0.0, 6.5] {
+                    canvas.draw_quad(
+                        UiRect::new(cx - 11.0, cy + dy - 1.5, 3.4, 3.4),
+                        QuadStyle::solid(fg, 1.7),
+                    );
+                    canvas.draw_quad(
+                        UiRect::new(cx - 5.0, cy + dy - 1.3, 16.0, 2.6),
+                        QuadStyle::solid(fg, 1.3),
+                    );
+                }
+            }
+            TransportButton::AudioTrack => {}
+            TransportButton::SubtitleTrack => {
+                canvas.draw_quad(
+                    UiRect::new(cx - 15.0, cy - 11.0, 30.0, 22.0),
+                    QuadStyle::solid(UiColor::TRANSPARENT, 4.0).with_border(2.0, fg),
+                );
+            }
+            TransportButton::PlaybackInfo => {
+                canvas.draw_quad(
+                    UiRect::new(cx - 12.0, cy - 12.0, 24.0, 24.0),
+                    QuadStyle::solid(UiColor::TRANSPARENT, 12.0).with_border(2.2, fg),
+                );
+            }
+        }
+    }
+
+    fn render_transport_button_text(
+        &self,
+        canvas: &mut dyn ScreenCanvas,
+        btn: TransportButton,
+        alpha: f32,
+    ) {
+        let rect = self.transport_button_rect(btn);
+        let focused =
+            self.active_modal == OsdModal::None && self.focus == OsdFocusTarget::Transport(btn);
+        let toggled = matches!(btn, TransportButton::PlaybackInfo) && self.show_nerd_stats;
+        let (fg, (cx, cy)) = (icon_fg(focused, toggled).scale_alpha(alpha), rect.center());
+        match btn {
             TransportButton::AudioTrack => {
                 canvas.draw_text(
                     (cx, cy - 10.0),
@@ -1103,10 +1241,6 @@ impl PlayerOsd {
                 );
             }
             TransportButton::SubtitleTrack => {
-                canvas.draw_quad(
-                    UiRect::new(cx - 15.0, cy - 11.0, 30.0, 22.0),
-                    QuadStyle::solid(UiColor::TRANSPARENT, 4.0).with_border(2.0, fg),
-                );
                 canvas.draw_text(
                     (cx, cy - 9.0),
                     "CC",
@@ -1114,16 +1248,16 @@ impl PlayerOsd {
                 );
             }
             TransportButton::PlaybackInfo => {
-                canvas.draw_quad(
-                    UiRect::new(cx - 12.0, cy - 12.0, 24.0, 24.0),
-                    QuadStyle::solid(UiColor::TRANSPARENT, 12.0).with_border(2.2, fg),
-                );
                 canvas.draw_text(
                     (cx, cy - 10.0),
                     "i",
                     TextStyle::new(15.0, fg, FontWeight::Bold).with_align(TextAlign::Center),
                 );
             }
+            TransportButton::Rewind
+            | TransportButton::PlayPause
+            | TransportButton::FastForward
+            | TransportButton::Chapters => {}
         }
     }
 
@@ -1134,49 +1268,42 @@ impl PlayerOsd {
             self.skip_pill_rect(),
         );
         let focused = self.active_modal == OsdModal::None && self.focus == OsdFocusTarget::SkipPill;
-        let bg = (if focused {
-            TvColors::ACCENT
-        } else {
-            UiColor::rgb(0x30, 0x30, 0x30)
-        })
-        .scale_alpha(pill_alpha);
-        let fg = (if focused {
-            TvColors::ACCENT_CONTRAST
-        } else {
-            UiColor::rgba(255, 255, 255, 222)
-        })
-        .scale_alpha(pill_alpha);
-        let icon_col = (if focused {
-            TvColors::ACCENT_CONTRAST
-        } else {
-            TvColors::ACCENT
-        })
-        .scale_alpha(pill_alpha);
+        let f_t = ease_out_cubic(self.skip_pill_focus_anim);
+        let bg = UiColor::rgb(0x30, 0x30, 0x30)
+            .lerp(TvColors::ACCENT, f_t)
+            .scale_alpha(pill_alpha);
+        let fg = UiColor::rgba(255, 255, 255, 222)
+            .lerp(TvColors::ACCENT_CONTRAST, f_t)
+            .scale_alpha(pill_alpha);
+        let icon_col = TvColors::ACCENT
+            .lerp(TvColors::ACCENT_CONTRAST, f_t)
+            .scale_alpha(pill_alpha);
         let border = if focused {
             TvColors::TEXT_PRIMARY.with_alpha(0.35 * pill_alpha)
         } else {
             TvColors::ACCENT.scale_alpha(pill_alpha)
         };
+        let draw_rect = rect.scaled_from_center(1.0 + 0.03 * f_t);
         canvas.draw_quad(
-            rect,
+            draw_rect,
             QuadStyle::solid(bg, 4.0)
                 .with_border(2.0, border)
                 .with_shadow(
-                    if focused { 12.0 } else { 6.0 },
+                    6.0 + 6.0 * f_t,
                     TvColors::ACCENT.with_alpha(0.32 * pill_alpha),
                 ),
         );
-        let sz = TypographyScale::TV_1080P.skip_pill_px;
-        canvas.draw_text(
-            (rect.x + 20.0, rect.center().1 - sz * 0.62),
-            label,
-            TextStyle::new(sz, fg, FontWeight::Bold),
-        );
-        let (ix, iy) = (rect.right() - 26.0, rect.center().1);
+        let (ix, iy) = (draw_rect.right() - 26.0, draw_rect.center().1);
         paint_double_chevron(canvas, (ix - 3.0, iy), true, icon_col);
         canvas.draw_quad(
             UiRect::new(ix + 5.0, iy - 7.0, 2.6, 14.0),
             QuadStyle::solid(icon_col, 1.2),
+        );
+        let sz = TypographyScale::TV_1080P.skip_pill_px;
+        canvas.draw_text(
+            (draw_rect.x + 20.0, draw_rect.center().1 - sz * 0.62),
+            label,
+            TextStyle::new(sz, fg, FontWeight::Bold),
         );
     }
 
@@ -1214,9 +1341,10 @@ impl PlayerOsd {
     }
 
     fn render_modal_picker(&self, canvas: &mut dyn ScreenCanvas) {
+        let fade = ease_out_cubic(self.modal_anim.max(0.18));
         canvas.draw_quad(
             UiRect::new(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT),
-            QuadStyle::solid(UiColor::rgba(16, 16, 16, 184), 0.0),
+            QuadStyle::solid(UiColor::rgba(16, 16, 16, 184).scale_alpha(fade), 0.0),
         );
         let sheet = self.modal_sheet_rect();
         canvas.draw_quad(
@@ -1225,25 +1353,30 @@ impl PlayerOsd {
                 .with_border(1.5, TvColors::DIVIDER)
                 .with_shadow(18.0, TvColors::CARD_SHADOW),
         );
-        let heading = match self.active_modal {
-            OsdModal::AudioPicker => "Audio Track",
-            OsdModal::SubtitlePicker => "Subtitles",
-            OsdModal::None => "",
-        };
-        canvas.draw_text(
-            (sheet.x + 28.0, sheet.y + 22.0),
-            heading,
-            TextStyle::new(24.0, TvColors::TEXT_PRIMARY, FontWeight::Bold),
-        );
         canvas.draw_quad(
             UiRect::new(sheet.x, sheet.y + 66.0, sheet.w, 1.0),
             QuadStyle::solid(TvColors::DIVIDER, 0.0),
         );
+        let heading = match self.active_modal {
+            OsdModal::AudioPicker => "Audio Track",
+            OsdModal::SubtitlePicker => "Subtitles",
+            OsdModal::ChapterPicker => "Chapters",
+            OsdModal::None => "",
+        };
         let entries = self.modal_entries();
         if entries.is_empty() {
             canvas.draw_text(
+                (sheet.x + 28.0, sheet.y + 22.0),
+                heading,
+                TextStyle::new(24.0, TvColors::TEXT_PRIMARY, FontWeight::Bold),
+            );
+            let empty_msg = match self.active_modal {
+                OsdModal::ChapterPicker => "No chapters available",
+                _ => "No tracks available",
+            };
+            canvas.draw_text(
                 (sheet.center().0, sheet.y + 104.0),
-                "No tracks available",
+                empty_msg,
                 TextStyle::new(18.0, TvColors::TEXT_SECONDARY, FontWeight::Regular)
                     .with_align(TextAlign::Center),
             );
@@ -1251,7 +1384,7 @@ impl PlayerOsd {
         }
         let end = (self.modal_scroll_row + MODAL_VISIBLE_ROWS).min(entries.len());
         for (vis_slot, idx) in (self.modal_scroll_row..end).enumerate() {
-            let (ref label, is_sel) = entries[idx];
+            let (_, is_sel) = entries[idx];
             let (is_foc, row) = (
                 idx == self.modal_index,
                 UiRect::new(
@@ -1279,6 +1412,23 @@ impl PlayerOsd {
                     },
                 );
             }
+        }
+        canvas.draw_text(
+            (sheet.x + 28.0, sheet.y + 22.0),
+            heading,
+            TextStyle::new(24.0, TvColors::TEXT_PRIMARY, FontWeight::Bold),
+        );
+        for (vis_slot, idx) in (self.modal_scroll_row..end).enumerate() {
+            let (ref label, is_sel) = entries[idx];
+            let (is_foc, row) = (
+                idx == self.modal_index,
+                UiRect::new(
+                    sheet.x + 16.0,
+                    sheet.y + 78.0 + vis_slot as f32 * 56.0,
+                    sheet.w - 32.0,
+                    50.0,
+                ),
+            );
             let col = if is_foc {
                 TvColors::ACCENT_CONTRAST
             } else {
@@ -1422,6 +1572,7 @@ impl PlayerOsd {
 
     fn open_modal(&mut self, modal: OsdModal) {
         self.active_modal = modal;
+        self.modal_anim = 0.25;
         self.scrub_preview_ms = None;
         self.wake_osd();
         self.modal_index = self
@@ -1439,6 +1590,16 @@ impl PlayerOsd {
         } else if self.modal_index >= self.modal_scroll_row + MODAL_VISIBLE_ROWS {
             self.modal_scroll_row = self.modal_index + 1 - MODAL_VISIBLE_ROWS;
         }
+    }
+
+    fn active_chapter_index(&self) -> Option<usize> {
+        let chapters = &self.plan.as_ref()?.chapters;
+        chapters
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, c)| c.start_ms() <= self.position_ms)
+            .map(|(i, _)| i)
     }
 
     fn modal_entries(&self) -> Vec<(String, bool)> {
@@ -1465,31 +1626,63 @@ impl PlayerOsd {
                 }
                 rows
             }
+            OsdModal::ChapterPicker => {
+                let active_idx = self.active_chapter_index();
+                self.plan.as_ref().map_or_else(Vec::new, |p| {
+                    p.chapters
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, ch)| {
+                            let title = if ch.name.trim().is_empty() {
+                                format!("Chapter {}", idx + 1)
+                            } else {
+                                ch.name.trim().to_string()
+                            };
+                            (
+                                format!("{title}  ({})", format_hms(ch.start_ms())),
+                                active_idx == Some(idx),
+                            )
+                        })
+                        .collect()
+                })
+            }
         }
     }
 
     fn confirm_modal_selection(&mut self) -> Option<AppAction> {
-        let plan = self.plan.as_mut()?;
         match self.active_modal {
             OsdModal::None => None,
             OsdModal::AudioPicker => {
+                let plan = self.plan.as_mut()?;
                 let i = plan.audio_tracks.get(self.modal_index)?.index;
                 plan.selected_audio_stream_index = Some(i);
                 Some(AppAction::SelectAudioTrack { stream_index: i })
             }
             OsdModal::SubtitlePicker if self.modal_index == 0 => {
+                let plan = self.plan.as_mut()?;
                 self.external_subtitles = None;
                 plan.selected_subtitle_stream_index = None;
                 plan.subtitle_delivery = SubtitleDelivery::None;
                 Some(AppAction::SelectSubtitleTrack { stream_index: None })
             }
             OsdModal::SubtitlePicker => {
+                let plan = self.plan.as_mut()?;
                 let i = plan.subtitle_tracks.get(self.modal_index - 1)?.index;
                 self.external_subtitles = None;
                 plan.selected_subtitle_stream_index = Some(i);
                 Some(AppAction::SelectSubtitleTrack {
                     stream_index: Some(i),
                 })
+            }
+            OsdModal::ChapterPicker => {
+                let position_ms = self
+                    .plan
+                    .as_ref()?
+                    .chapters
+                    .get(self.modal_index)?
+                    .start_ms();
+                self.set_position_ms(position_ms);
+                Some(AppAction::SeekToMs { position_ms })
             }
         }
     }
@@ -1604,6 +1797,7 @@ impl PlayerOsd {
                 return UiRect::new(OSD_SIDE_PADDING + 72.0, y, 64.0, 64.0)
             }
             TransportButton::FastForward => OSD_SIDE_PADDING + 152.0,
+            TransportButton::Chapters => LOGICAL_WIDTH - OSD_SIDE_PADDING - 266.0,
             TransportButton::AudioTrack => LOGICAL_WIDTH - OSD_SIDE_PADDING - 196.0,
             TransportButton::SubtitleTrack => LOGICAL_WIDTH - OSD_SIDE_PADDING - 126.0,
             TransportButton::PlaybackInfo => LOGICAL_WIDTH - OSD_SIDE_PADDING - 56.0,
@@ -1653,6 +1847,62 @@ impl PlayerOsd {
                 .contains(x, y)
             })
             .map(|(_, i)| i)
+    }
+}
+
+fn wrap_subtitle_line(
+    canvas: &dyn ScreenCanvas,
+    line: &str,
+    size_px: f32,
+    max_w: f32,
+    max_rows: usize,
+    out: &mut Vec<String>,
+    widest: &mut f32,
+) {
+    if max_rows == 0 {
+        return;
+    }
+    let full_w = canvas.measure_text(line, size_px, FontWeight::Medium);
+    if full_w <= max_w || !line.contains(char::is_whitespace) {
+        *widest = widest.max(full_w.min(max_w));
+        out.push(line.to_string());
+        return;
+    }
+
+    let mut cur = String::new();
+    let mut cur_w = 0.0_f32;
+    let mut words = line.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        let candidate = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{cur} {word}")
+        };
+        let cand_w = canvas.measure_text(&candidate, size_px, FontWeight::Medium);
+        if cand_w <= max_w || cur.is_empty() {
+            cur = candidate;
+            cur_w = cand_w;
+        } else {
+            *widest = widest.max(cur_w.min(max_w));
+            out.push(cur);
+            if out.len() + 1 >= max_rows && words.peek().is_some() {
+                let mut rest = String::from(word);
+                for rem in words {
+                    rest.push(' ');
+                    rest.push_str(rem);
+                }
+                let rw = canvas.measure_text(&rest, size_px, FontWeight::Medium);
+                *widest = widest.max(rw.min(max_w));
+                out.push(rest);
+                return;
+            }
+            cur = word.to_string();
+            cur_w = canvas.measure_text(&cur, size_px, FontWeight::Medium);
+        }
+    }
+    if !cur.is_empty() && out.len() < max_rows {
+        *widest = widest.max(cur_w.min(max_w));
+        out.push(cur);
     }
 }
 
@@ -1777,7 +2027,8 @@ fn paint_double_chevron(
 #[cfg(test)]
 mod tests {
     use beroe_models::{
-        MediaSegmentType, MediaStream, MediaStreamType, MediaTransportProtocol, TICKS_PER_SECOND,
+        ChapterInfo, MediaSegmentType, MediaStream, MediaStreamType, MediaTransportProtocol,
+        TICKS_PER_SECOND,
     };
 
     use super::super::keyboard::{DrawCommand, DrawCommandList};
@@ -1850,6 +2101,22 @@ mod tests {
                     1_320 * TICKS_PER_SECOND,
                     1_440 * TICKS_PER_SECOND,
                 ),
+            ],
+            chapters: vec![
+                ChapterInfo {
+                    index: 0,
+                    name: "Cold Open".into(),
+                    start_position_ticks: 0,
+                    image_tag: None,
+                    blurhash: None,
+                },
+                ChapterInfo {
+                    index: 1,
+                    name: "Liftoff".into(),
+                    start_position_ticks: 180 * TICKS_PER_SECOND,
+                    image_tag: None,
+                    blurhash: None,
+                },
             ],
             ..Default::default()
         }
@@ -1940,6 +2207,25 @@ mod tests {
         assert_eq!(
             aud.actions,
             vec![AppAction::SelectAudioTrack { stream_index: 4 }]
+        );
+
+        // Navigate PlayPause -> FastForward -> Chapters and jump to chapter 2.
+        let _ = osd.handle_input(&key_down(KeyCode::Down));
+        let _ = osd.handle_input(&key_down(KeyCode::Right));
+        let _ = osd.handle_input(&key_down(KeyCode::Right));
+        assert_eq!(
+            osd.focused_target(),
+            OsdFocusTarget::Transport(TransportButton::Chapters)
+        );
+        let _ = osd.handle_input(&key_down(KeyCode::Ok));
+        assert_eq!(osd.active_modal(), OsdModal::ChapterPicker);
+        let _ = osd.handle_input(&key_down(KeyCode::Down));
+        let chap = osd.handle_input(&key_down(KeyCode::Ok));
+        assert_eq!(
+            chap.actions,
+            vec![AppAction::SeekToMs {
+                position_ms: 180_000
+            }]
         );
 
         let _ = osd.handle_input(&key_down(KeyCode::Red));

@@ -130,7 +130,7 @@ impl UserSettings {
             burn_subtitles: BurnSubtitlesMode::AllComplexFormats,
             always_burn_in_subtitle_when_transcoding: true,
             prefer_fmp4_hls: true,
-            enable_backdrops: true,
+            enable_backdrops: false,
             autoplay_next_episode: true,
             allow_av1_direct_play: true,
             skip_forward_seconds: 30,
@@ -149,6 +149,7 @@ impl UserSettings {
         Self {
             max_bitrate_bps: DEFAULT_DESKTOP_MAX_BITRATE_BPS,
             burn_subtitles: BurnSubtitlesMode::Auto,
+            enable_backdrops: true,
             image_cache_max_bytes: 64 * 1024 * 1024,
             texture_cache_max_bytes: 128 * 1024 * 1024,
             ..Self::default_tv()

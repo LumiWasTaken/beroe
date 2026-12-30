@@ -748,14 +748,26 @@ mod imp {
             out: &mut Vec<InputEvent>,
         ) {
             let mut raw = RawSdlEvent::default();
+            let mut latest_pointer_move: Option<InputEvent> = None;
             while unsafe { (self.sdl_poll_event)(&mut raw) } != 0 {
                 match decode_sdl_event_bytes(&raw.bytes, self.is_webos_sdl, translator) {
                     DecodedSdlAction::None => {}
-                    DecodedSdlAction::Event(ev) => out.push(ev),
+                    DecodedSdlAction::Event(ev @ InputEvent::PointerMove { .. }) => {
+                        latest_pointer_move = Some(ev);
+                    }
+                    DecodedSdlAction::Event(ev) => {
+                        if let Some(pm) = latest_pointer_move.take() {
+                            out.push(pm);
+                        }
+                        out.push(ev);
+                    }
                     DecodedSdlAction::Resized {
                         width: mut w,
                         height: mut h,
                     } => {
+                        if let Some(pm) = latest_pointer_move.take() {
+                            out.push(pm);
+                        }
                         if let Some(get_drawable) = self.sdl_gl_get_drawable_size {
                             let mut dw = w as c_int;
                             let mut dh = h as c_int;
@@ -770,6 +782,9 @@ mod imp {
                         out.push(translator.on_window_resized(w, h));
                     }
                 }
+            }
+            if let Some(pm) = latest_pointer_move {
+                out.push(pm);
             }
         }
     }

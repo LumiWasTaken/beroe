@@ -17,15 +17,16 @@ pub const DEFAULT_BACKDROP_QUALITY: u8 = 75;
 pub const DEFAULT_CARD_MAX_WIDTH: u32 = 360;
 pub const DEFAULT_BACKDROP_MAX_WIDTH: u32 = 1280;
 
-const RESUME_FIELDS: &str = "PrimaryImageAspectRatio,BasicSyncInfo,MediaSources,Overview,Chapters";
-const NEXT_UP_FIELDS: &str = "PrimaryImageAspectRatio,MediaSources,Overview";
-const LATEST_FIELDS: &str = "PrimaryImageAspectRatio,Overview,ChildCount,RecursiveItemCount";
+const RESUME_FIELDS: &str = "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,BasicSyncInfo,MediaSources,Overview,Chapters";
+const NEXT_UP_FIELDS: &str = "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,MediaSources,Overview";
+const LATEST_FIELDS: &str = "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,Overview,ChildCount,RecursiveItemCount";
 const LIBRARY_FIELDS: &str =
-    "PrimaryImageAspectRatio,Overview,Genres,CommunityRating,OfficialRating,ChildCount,RecursiveItemCount";
-const SEASON_FIELDS: &str = "PrimaryImageAspectRatio,Overview,ChildCount,RecursiveItemCount";
-const EPISODE_FIELDS: &str = "PrimaryImageAspectRatio,Overview,MediaSources,Chapters";
+    "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,SortName,Overview,Genres,CommunityRating,OfficialRating,ChildCount,RecursiveItemCount";
+const SEASON_FIELDS: &str = "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,Overview,ChildCount,RecursiveItemCount";
+const EPISODE_FIELDS: &str = "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,Overview,MediaSources,Chapters";
 const SIMILAR_FIELDS: &str =
-    "PrimaryImageAspectRatio,Overview,CommunityRating,OfficialRating,ProductionYear";
+    "PrimaryImageAspectRatio,SeriesPrimaryImageTag,ParentThumbImageTag,ParentBackdropImageTags,ParentLogoImageTag,OriginalTitle,Overview,CommunityRating,OfficialRating,ProductionYear";
+const PERSON_FIELDS: &str = "PrimaryImageAspectRatio,OriginalTitle";
 const IMAGE_TYPES_ALL: &str = "Primary,Backdrop,Thumb,Logo";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -187,13 +188,14 @@ impl CatalogApi {
         limit: Option<u32>,
     ) -> HttpResult<Vec<MediaItem>> {
         let uid = require_raw_param("user_id", user_id)?;
+        let enable_resumable = if series_id.is_some() { "true" } else { "false" };
         let mut owned = vec![
             ("UserId", uid.to_string()),
             (
                 "Limit",
                 limit.unwrap_or(DEFAULT_NEXT_UP_LIMIT).max(1).to_string(),
             ),
-            ("EnableResumable", "false".to_string()),
+            ("EnableResumable", enable_resumable.to_string()),
             ("Fields", NEXT_UP_FIELDS.to_string()),
             ("EnableImageTypes", IMAGE_TYPES_ALL.to_string()),
             ("ImageTypeLimit", "1".to_string()),
@@ -366,8 +368,14 @@ impl CatalogApi {
                     .into_iter()
                     .next();
                 seasons = self.get_seasons(user_id, &item.id)?;
-                if let Some(first) = seasons.first() {
-                    episodes = self.get_episodes(user_id, &item.id, Some(&first.id))?;
+                let initial_season = next_up
+                    .as_ref()
+                    .and_then(|ep| ep.season_id.as_deref())
+                    .and_then(|sid| seasons.iter().find(|s| s.id == sid))
+                    .or_else(|| seasons.iter().find(|s| s.index_number != Some(0)))
+                    .or_else(|| seasons.first());
+                if let Some(season) = initial_season {
+                    episodes = self.get_episodes(user_id, &item.id, Some(&season.id))?;
                 }
             }
             MediaItemKind::Season => {
@@ -378,7 +386,8 @@ impl CatalogApi {
             _ => {}
         }
         let similar = if item.kind == MediaItemKind::Person {
-            Vec::new()
+            self.get_person_items(user_id, &item.id, Some(DEFAULT_SIMILAR_LIMIT))
+                .unwrap_or_default()
         } else {
             self.get_similar_items(user_id, &item.id, Some(DEFAULT_SIMILAR_LIMIT))?
         };
@@ -414,7 +423,7 @@ impl CatalogApi {
         let mut owned = vec![
             ("UserId", uid.to_string()),
             ("Fields", EPISODE_FIELDS.to_string()),
-            ("EnableImageTypes", "Primary,Backdrop,Thumb".to_string()),
+            ("EnableImageTypes", IMAGE_TYPES_ALL.to_string()),
             ("ImageTypeLimit", "1".to_string()),
         ];
         if let Some(season) = clean_opt_str(season_id) {
@@ -442,6 +451,29 @@ impl CatalogApi {
         self.fetch_item_list(&format!("/Items/{iid}/Similar"), &query)
     }
 
+    pub fn get_person_items(
+        &self,
+        user_id: &str,
+        person_id: &str,
+        limit: Option<u32>,
+    ) -> HttpResult<Vec<MediaItem>> {
+        let uid = encode_path_segment(user_id)?;
+        let pid = require_raw_param("person_id", person_id)?;
+        let limit_str = limit.unwrap_or(DEFAULT_SIMILAR_LIMIT).max(1).to_string();
+        let query = [
+            ("PersonIds", pid),
+            ("Recursive", "true"),
+            ("IncludeItemTypes", "Movie,Series"),
+            ("SortBy", "PremiereDate,SortName"),
+            ("SortOrder", "Descending"),
+            ("Limit", limit_str.as_str()),
+            ("Fields", SIMILAR_FIELDS),
+            ("EnableImageTypes", IMAGE_TYPES_ALL),
+            ("ImageTypeLimit", "1"),
+        ];
+        self.fetch_item_list(&format!("/Users/{uid}/Items"), &query)
+    }
+
     pub fn search_items(
         &self,
         user_id: &str,
@@ -457,7 +489,7 @@ impl CatalogApi {
         let per_cat = limit_per_category
             .unwrap_or(DEFAULT_SEARCH_CATEGORY_LIMIT)
             .max(1);
-        let primary_limit = per_cat.saturating_mul(3).to_string();
+        let primary_limit = per_cat.saturating_mul(4).to_string();
         let category_limit = per_cat.to_string();
         let items_path = format!("/Users/{uid_seg}/Items");
 
@@ -495,17 +527,19 @@ impl CatalogApi {
             ("UserId", uid_raw),
             ("SearchTerm", trimmed),
             ("Limit", category_limit.as_str()),
-            ("Fields", "PrimaryImageAspectRatio"),
+            ("Fields", PERSON_FIELDS),
             ("EnableImageTypes", "Primary"),
             ("ImageTypeLimit", "1"),
         ];
-        push_typed_items(
-            &mut results.people,
-            self.fetch_item_list("/Persons", &persons_query)?,
-            MediaItemKind::Person,
-            per_cat,
-            false,
-        );
+        if let Ok(people) = self.fetch_item_list("/Persons", &persons_query) {
+            push_typed_items(
+                &mut results.people,
+                people,
+                MediaItemKind::Person,
+                per_cat,
+                false,
+            );
+        }
         Ok(results)
     }
 
@@ -519,7 +553,7 @@ impl CatalogApi {
         let per_cat = limit_per_category
             .unwrap_or(DEFAULT_SEARCH_CATEGORY_LIMIT)
             .max(1);
-        let primary_limit = per_cat.saturating_mul(3).to_string();
+        let primary_limit = per_cat.saturating_mul(4).to_string();
         let category_limit = per_cat.to_string();
         let items_path = format!("/Users/{uid_seg}/Items");
 
@@ -559,7 +593,7 @@ impl CatalogApi {
             ("UserId", uid_raw),
             ("IsFavorite", "true"),
             ("Limit", category_limit.as_str()),
-            ("Fields", "PrimaryImageAspectRatio"),
+            ("Fields", PERSON_FIELDS),
             ("EnableImageTypes", "Primary"),
             ("ImageTypeLimit", "1"),
         ];
@@ -777,13 +811,26 @@ fn normalize_item_value(val: &mut Value) {
     }
 
     if let Some(Value::Object(hashes)) = obj.get("ImageBlurHashes").cloned() {
-        let p_tag = first_str(obj, &["PrimaryImageTag"]);
+        let p_tag = first_str(
+            obj,
+            &[
+                "PrimaryImageTag",
+                "SeriesPrimaryImageTag",
+                "ParentPrimaryImageTag",
+                "AlbumPrimaryImageTag",
+            ],
+        );
         let b_tag = first_array_str(obj, "BackdropImageTags")
             .or_else(|| first_array_str(obj, "ParentBackdropImageTags"))
             .map(str::to_owned);
         let t_tag = first_str(
             obj,
-            &["ThumbImageTag", "thumb_image_tag", "ParentThumbImageTag"],
+            &[
+                "ThumbImageTag",
+                "thumb_image_tag",
+                "SeriesThumbImageTag",
+                "ParentThumbImageTag",
+            ],
         );
         let l_tag = first_str(
             obj,
@@ -1165,5 +1212,30 @@ mod tests {
 
         handle.join().map_err(|_| "mock server thread panicked")??;
         Ok(())
+    }
+
+    #[test]
+    fn catalog_field_constants_include_inherited_artwork_metadata() {
+        let required = [
+            "PrimaryImageAspectRatio",
+            "SeriesPrimaryImageTag",
+            "ParentThumbImageTag",
+            "ParentBackdropImageTags",
+            "ParentLogoImageTag",
+        ];
+        for (name, fields) in [
+            ("RESUME_FIELDS", RESUME_FIELDS),
+            ("NEXT_UP_FIELDS", NEXT_UP_FIELDS),
+            ("LATEST_FIELDS", LATEST_FIELDS),
+            ("LIBRARY_FIELDS", LIBRARY_FIELDS),
+        ] {
+            let parts: Vec<&str> = fields.split(',').collect();
+            for req in required {
+                assert!(
+                    parts.contains(&req),
+                    "{name} missing required artwork field {req}"
+                );
+            }
+        }
     }
 }

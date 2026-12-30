@@ -8,7 +8,7 @@ use beroe_backend::{
     BackendError, BackendResult, GlFboTarget, PlayerEvent, RenderMode, VideoPlayerBackend,
     VideoRect,
 };
-use beroe_models::{MediaTransportProtocol, PlayMethod, PlaybackPlan};
+use beroe_models::{MediaTransportProtocol, PlayMethod, PlaybackPlan, SubtitleDelivery};
 use beroe_ui::{LOGICAL_CANVAS_HEIGHT, LOGICAL_CANVAS_WIDTH};
 
 use crate::app_id::{resolve_webos_app_id_or, DEFAULT_WEBOS_APP_ID};
@@ -37,7 +37,12 @@ pub fn build_ndl_load_option_json(
     let transport_type = match plan.transport {
         MediaTransportProtocol::Fmp4Hls => "HLS",
         MediaTransportProtocol::HttpProgressive => {
-            if plan.stream_url.contains(".m3u8") {
+            let path = plan
+                .stream_url
+                .split('?')
+                .next()
+                .unwrap_or(&plan.stream_url);
+            if path.ends_with(".m3u8") || plan.stream_url.contains(".m3u8") {
                 "HLS"
             } else {
                 plan.transport.webos_transport_type()
@@ -107,12 +112,19 @@ pub fn build_ndl_load_option_json(
         }),
     );
 
-    serde_json::json!({ "option": serde_json::Value::Object(option) }).to_string()
+    serde_json::json!({
+        "mediaTransportType": transport_type,
+        "option": serde_json::Value::Object(option),
+    })
+    .to_string()
 }
 
 #[cfg(any(target_os = "linux", test))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct DeferredNdlCommands {
+    pub play_state: Option<bool>,
+    pub deferred_seek_ms: Option<u64>,
+    pub playback_rate: Option<f32>,
     pub subtitle_track_ordinal: Option<Option<u32>>,
     pub audio_track_ordinal: Option<u32>,
     pub fallback_seek_ms: Option<u64>,
@@ -129,10 +141,15 @@ pub(crate) struct NdlCallbackState {
     pub observed_clock_ms: Option<u64>,
     pub buffering: bool,
     pub seek_in_flight: bool,
+    pub pending_play_state: Option<bool>,
+    pub deferred_seek_ms: Option<u64>,
+    pub pending_playback_rate: Option<f32>,
     pub pending_seek_target_ms: Option<u64>,
     pub pending_initial_seek_ms: Option<u64>,
     pub pending_audio_track_ordinal: Option<u32>,
     pub pending_subtitle_track_ordinal: Option<Option<u32>>,
+    pub audio_retried_after_source_info: bool,
+    pub subtitle_retried_after_source_info: bool,
     pub direct_play_active: bool,
     pub events: VecDeque<PlayerEvent>,
 }
@@ -148,6 +165,9 @@ impl NdlCallbackState {
         self.observed_clock_ms = None;
         self.buffering = false;
         self.seek_in_flight = false;
+        self.pending_play_state = Some(true);
+        self.deferred_seek_ms = None;
+        self.pending_playback_rate = None;
         self.pending_seek_target_ms = None;
         self.pending_initial_seek_ms =
             (plan.start_position_ms > 0).then_some(plan.start_position_ms);
@@ -158,8 +178,16 @@ impl NdlCallbackState {
         } else {
             None
         };
-        // Disable SMP embedded subtitles on load; client renders .srt/.vtt in GLES2 and server burns .ass/PGS.
-        self.pending_subtitle_track_ordinal = Some(None);
+        self.pending_subtitle_track_ordinal = match &plan.subtitle_delivery {
+            SubtitleDelivery::Embedded { stream_index, .. } => plan
+                .embedded_subtitle_track_ordinal(*stream_index)
+                .and_then(|ord| u32::try_from(ord).ok())
+                .map(Some)
+                .or(Some(None)),
+            _ => Some(None),
+        };
+        self.audio_retried_after_source_info = false;
+        self.subtitle_retried_after_source_info = false;
         self.direct_play_active = plan.play_method == PlayMethod::DirectPlay;
         self.events.clear();
     }
@@ -186,6 +214,9 @@ impl NdlCallbackState {
             return DeferredNdlCommands::default();
         }
 
+        let play_state = self.pending_play_state.take();
+        let deferred_seek_ms = self.deferred_seek_ms.take();
+        let playback_rate = self.pending_playback_rate.take();
         let subtitle_track_ordinal = self.pending_subtitle_track_ordinal.take();
         let audio_track_ordinal = self.pending_audio_track_ordinal.take();
 
@@ -206,6 +237,9 @@ impl NdlCallbackState {
         }
 
         DeferredNdlCommands {
+            play_state,
+            deferred_seek_ms,
+            playback_rate,
             subtitle_track_ordinal,
             audio_track_ordinal,
             fallback_seek_ms,
@@ -279,6 +313,13 @@ pub(crate) fn apply_ndl_event_json(raw_json: &str, state: &mut NdlCallbackState)
         }
     }
 
+    if obj.contains_key("unloadCompleted") {
+        state.loaded = false;
+        state.playing_seen = false;
+        state.source_info_seen = false;
+        state.buffering = false;
+    }
+
     if (obj.contains_key("loadCompleted") || obj.contains_key("preloadCompleted")) && !state.loaded
     {
         state.loaded = true;
@@ -295,6 +336,7 @@ pub(crate) fn apply_ndl_event_json(raw_json: &str, state: &mut NdlCallbackState)
     {
         state.playing_seen = true;
         state.paused = false;
+        state.pending_play_state = None;
         state.events.push_back(PlayerEvent::Playing);
     }
 
@@ -908,6 +950,7 @@ mod imp {
 pub struct WebOsNdlBackend {
     app_id: String,
     exported_window_id: Option<String>,
+    surface_size: (u32, u32),
     volume_percent: u8,
     stream_loaded: bool,
     #[cfg(target_os = "linux")]
@@ -962,6 +1005,7 @@ impl WebOsNdlBackend {
             Ok(Self {
                 app_id,
                 exported_window_id,
+                surface_size: (LOGICAL_CANVAS_WIDTH, LOGICAL_CANVAS_HEIGHT),
                 volume_percent: 100,
                 stream_loaded: false,
                 used_load_with_option: true,
@@ -992,6 +1036,25 @@ impl WebOsNdlBackend {
         self.exported_window_id = window_id;
     }
 
+    pub fn set_surface_size(&mut self, width: u32, height: u32) {
+        self.surface_size = (width.max(1), height.max(1));
+    }
+
+    fn scale_custom_video_rect(&self, rect: VideoRect) -> VideoRect {
+        let (sw, sh) = self.surface_size;
+        if sw == LOGICAL_CANVAS_WIDTH && sh == LOGICAL_CANVAS_HEIGHT {
+            return rect;
+        }
+        let sx = f64::from(sw) / f64::from(LOGICAL_CANVAS_WIDTH);
+        let sy = f64::from(sh) / f64::from(LOGICAL_CANVAS_HEIGHT);
+        VideoRect {
+            x: (f64::from(rect.x) * sx).round() as i32,
+            y: (f64::from(rect.y) * sy).round() as i32,
+            width: ((f64::from(rect.width) * sx).round().max(1.0)) as u32,
+            height: ((f64::from(rect.height) * sy).round().max(1.0)) as u32,
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn flush_deferred_commands(&mut self) {
         if !self.stream_loaded {
@@ -999,31 +1062,59 @@ impl WebOsNdlBackend {
         }
 
         let hw_pos = self.native.current_position_ms();
-        let (cmds, playing_seen) = {
+        let (cmds, source_info_seen, audio_retried, sub_retried) = {
             let Ok(mut guard) = self.callback_state.lock() else {
                 return;
             };
-            let playing = guard.playing_seen;
+            let src_seen = guard.source_info_seen;
+            let a_retried = guard.audio_retried_after_source_info;
+            let s_retried = guard.subtitle_retried_after_source_info;
             let cmds = guard.take_ready_commands(self.used_load_with_option, hw_pos);
-            (cmds, playing)
+            (cmds, src_seen, a_retried, s_retried)
         };
 
+        match cmds.play_state {
+            Some(true) => {
+                let _ = self.native.play();
+            }
+            Some(false) => {
+                let _ = self.native.pause();
+            }
+            None => {}
+        }
+
+        if let Some(rate) = cmds.playback_rate {
+            let _ = self.native.set_playback_rate(rate);
+        }
+
         if let Some(sub_ord) = cmds.subtitle_track_ordinal {
-            let _ = self.native.select_subtitle_track(sub_ord);
+            if self.native.select_subtitle_track(sub_ord).is_err()
+                && sub_ord.is_some()
+                && (!source_info_seen || !sub_retried)
+            {
+                if let Ok(mut guard) = self.callback_state.lock() {
+                    guard.subtitle_retried_after_source_info = source_info_seen;
+                    if guard.pending_subtitle_track_ordinal.is_none() {
+                        guard.pending_subtitle_track_ordinal = Some(sub_ord);
+                    }
+                }
+            }
         }
 
         if let Some(audio_ord) = cmds.audio_track_ordinal {
-            if self.native.select_audio_track(audio_ord).is_err() && !playing_seen {
-                // sourceInfo may populate audio track count after preloadCompleted; retry on playing.
+            if self.native.select_audio_track(audio_ord).is_err()
+                && (!source_info_seen || !audio_retried)
+            {
                 if let Ok(mut guard) = self.callback_state.lock() {
-                    if !guard.playing_seen && guard.pending_audio_track_ordinal.is_none() {
+                    guard.audio_retried_after_source_info = source_info_seen;
+                    if guard.pending_audio_track_ordinal.is_none() {
                         guard.pending_audio_track_ordinal = Some(audio_ord);
                     }
                 }
             }
         }
 
-        if let Some(seek_target) = cmds.fallback_seek_ms {
+        if let Some(seek_target) = cmds.deferred_seek_ms.or(cmds.fallback_seek_ms) {
             let _ = self.seek_ms(seek_target);
         }
     }
@@ -1088,12 +1179,24 @@ impl VideoPlayerBackend for WebOsNdlBackend {
                 VideoRect {
                     x: 0,
                     y: 0,
-                    width: LOGICAL_CANVAS_WIDTH,
-                    height: LOGICAL_CANVAS_HEIGHT,
+                    width: self.surface_size.0,
+                    height: self.surface_size.1,
                 },
                 NDL_DISPLAY_FLAG_FULLSCREEN,
             );
-            self.native.play()?;
+            // uMediaClient::loadAsync transitions IsLoaded() only after loadCompleted arrives;
+            // calling NDL_MediaPlay while IsLoading() fails with -1 on webOS 7 hardware.
+            let loaded_sync = self.callback_state.lock().is_ok_and(|mut g| {
+                if g.loaded {
+                    g.pending_play_state = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            if loaded_sync {
+                self.native.play()?;
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1103,6 +1206,8 @@ impl VideoPlayerBackend for WebOsNdlBackend {
         self.active_plan = Some(plan.clone());
         self.stream_loaded = true;
         self.last_position_poll = Some(Instant::now());
+        #[cfg(target_os = "linux")]
+        self.flush_deferred_commands();
         Ok(())
     }
 
@@ -1113,7 +1218,22 @@ impl VideoPlayerBackend for WebOsNdlBackend {
             });
         }
         #[cfg(target_os = "linux")]
-        self.native.play()?;
+        {
+            let ready = self.callback_state.lock().map_or(true, |mut g| {
+                g.paused = false;
+                if g.is_ready_for_commands() {
+                    g.pending_play_state = None;
+                    true
+                } else {
+                    g.pending_play_state = Some(true);
+                    false
+                }
+            });
+            if ready {
+                self.native.play()?;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         if let Ok(mut guard) = self.callback_state.lock() {
             guard.paused = false;
         }
@@ -1127,7 +1247,22 @@ impl VideoPlayerBackend for WebOsNdlBackend {
             });
         }
         #[cfg(target_os = "linux")]
-        self.native.pause()?;
+        {
+            let ready = self.callback_state.lock().map_or(true, |mut g| {
+                g.paused = true;
+                if g.is_ready_for_commands() {
+                    g.pending_play_state = None;
+                    true
+                } else {
+                    g.pending_play_state = Some(false);
+                    false
+                }
+            });
+            if ready {
+                self.native.pause()?;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         if let Ok(mut guard) = self.callback_state.lock() {
             guard.paused = true;
         }
@@ -1140,20 +1275,30 @@ impl VideoPlayerBackend for WebOsNdlBackend {
                 subsystem: "WebOsNdlBackend::stream",
             });
         }
+        let mut ready = true;
         if let Ok(mut guard) = self.callback_state.lock() {
             guard.seek_in_flight = true;
             guard.pending_initial_seek_ms = None;
             guard.pending_seek_target_ms = Some(position_ms);
             guard.position_ms = position_ms;
+            #[cfg(target_os = "linux")]
+            if !guard.is_ready_for_commands() {
+                guard.deferred_seek_ms = Some(position_ms);
+                ready = false;
+            }
         }
         #[cfg(target_os = "linux")]
-        if let Err(err) = self.native.seek_ms(position_ms) {
-            if let Ok(mut guard) = self.callback_state.lock() {
-                guard.seek_in_flight = false;
-                guard.pending_seek_target_ms = None;
+        if ready {
+            if let Err(err) = self.native.seek_ms(position_ms) {
+                if let Ok(mut guard) = self.callback_state.lock() {
+                    guard.seek_in_flight = false;
+                    guard.pending_seek_target_ms = None;
+                }
+                return Err(err);
             }
-            return Err(err);
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = ready;
         Ok(())
     }
 
@@ -1228,20 +1373,23 @@ impl VideoPlayerBackend for WebOsNdlBackend {
     fn set_display_rect(&mut self, rect: VideoRect) -> BackendResult<()> {
         let is_full = rect.x == 0
             && rect.y == 0
-            && rect.width == LOGICAL_CANVAS_WIDTH
-            && rect.height == LOGICAL_CANVAS_HEIGHT;
-        let flag = if is_full {
-            NDL_DISPLAY_FLAG_FULLSCREEN
+            && ((rect.width == LOGICAL_CANVAS_WIDTH && rect.height == LOGICAL_CANVAS_HEIGHT)
+                || (rect.width == self.surface_size.0 && rect.height == self.surface_size.1));
+        let (target_rect, flag) = if is_full {
+            (rect, NDL_DISPLAY_FLAG_FULLSCREEN)
         } else {
-            NDL_DISPLAY_FLAG_CUSTOM_RECT
+            (
+                self.scale_custom_video_rect(rect),
+                NDL_DISPLAY_FLAG_CUSTOM_RECT,
+            )
         };
         #[cfg(target_os = "linux")]
         {
-            self.native.set_display_window(rect, flag)
+            self.native.set_display_window(target_rect, flag)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = flag;
+            let _ = (target_rect, flag);
             Ok(())
         }
     }
@@ -1256,20 +1404,29 @@ impl VideoPlayerBackend for WebOsNdlBackend {
 
         #[cfg(target_os = "linux")]
         {
-            let ready = if let Ok(mut guard) = self.callback_state.lock() {
+            let (ready, src_seen) = if let Ok(mut guard) = self.callback_state.lock() {
+                let s = guard.source_info_seen;
                 if guard.is_ready_for_commands() {
                     guard.pending_audio_track_ordinal = None;
-                    true
+                    (true, s)
                 } else {
                     guard.pending_audio_track_ordinal = Some(ordinal);
-                    false
+                    (false, s)
                 }
             } else {
-                true
+                (true, true)
             };
 
             if ready {
-                self.native.select_audio_track(ordinal)?;
+                if let Err(err) = self.native.select_audio_track(ordinal) {
+                    if !src_seen {
+                        if let Ok(mut guard) = self.callback_state.lock() {
+                            guard.pending_audio_track_ordinal = Some(ordinal);
+                        }
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
             }
             Ok(())
         }
@@ -1292,20 +1449,29 @@ impl VideoPlayerBackend for WebOsNdlBackend {
 
         #[cfg(target_os = "linux")]
         {
-            let ready = if let Ok(mut guard) = self.callback_state.lock() {
+            let (ready, src_seen) = if let Ok(mut guard) = self.callback_state.lock() {
+                let s = guard.source_info_seen;
                 if guard.is_ready_for_commands() {
                     guard.pending_subtitle_track_ordinal = None;
-                    true
+                    (true, s)
                 } else {
                     guard.pending_subtitle_track_ordinal = Some(ordinal);
-                    false
+                    (false, s)
                 }
             } else {
-                true
+                (true, true)
             };
 
             if ready {
-                self.native.select_subtitle_track(ordinal)?;
+                if let Err(err) = self.native.select_subtitle_track(ordinal) {
+                    if !src_seen && ordinal.is_some() {
+                        if let Ok(mut guard) = self.callback_state.lock() {
+                            guard.pending_subtitle_track_ordinal = Some(ordinal);
+                        }
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
             }
             Ok(())
         }
@@ -1324,13 +1490,29 @@ impl VideoPlayerBackend for WebOsNdlBackend {
                 subsystem: "WebOsNdlBackend::stream",
             });
         }
+        if !(0.1..=16.0).contains(&rate) {
+            return Err(BackendError::InvalidParameter {
+                detail: format!("invalid playback rate {rate}"),
+            });
+        }
         #[cfg(target_os = "linux")]
         {
-            self.native.set_playback_rate(rate)
+            let ready = self.callback_state.lock().map_or(true, |mut g| {
+                if g.is_ready_for_commands() {
+                    g.pending_playback_rate = None;
+                    true
+                } else {
+                    g.pending_playback_rate = Some(rate);
+                    false
+                }
+            });
+            if ready {
+                self.native.set_playback_rate(rate)?;
+            }
+            Ok(())
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = rate;
             Err(BackendError::Unsupported {
                 feature: "libNDL_media.so.1 requires linux",
             })
@@ -1381,6 +1563,7 @@ mod tests {
 
         let raw = build_ndl_load_option_json(&dp_plan, "org.beroe.app", Some("_export_win_1"));
         let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid option json");
+        assert_eq!(parsed["mediaTransportType"], "URI");
         assert_eq!(parsed["option"]["appId"], "org.beroe.app");
         assert_eq!(parsed["option"]["windowId"], "_export_win_1");
         assert_eq!(parsed["option"]["mediaTransportType"], "URI");
@@ -1405,6 +1588,7 @@ mod tests {
         };
         let hls_raw = build_ndl_load_option_json(&hls_plan, "org.beroe.app", None);
         let hls_parsed: serde_json::Value = serde_json::from_str(&hls_raw).expect("valid hls json");
+        assert_eq!(hls_parsed["mediaTransportType"], "HLS");
         assert_eq!(hls_parsed["option"]["mediaTransportType"], "HLS");
         assert_eq!(
             hls_parsed["option"]["bufferControl"]["maxBufferBytes"],
@@ -1445,6 +1629,7 @@ mod tests {
 
         apply_ndl_event_json(r#"{"loadCompleted":{}}"#, &mut state);
         let cmds_on_load = state.take_ready_commands(true, Some(0));
+        assert_eq!(cmds_on_load.play_state, Some(true));
         assert_eq!(cmds_on_load.audio_track_ordinal, Some(0));
         assert_eq!(cmds_on_load.subtitle_track_ordinal, Some(None));
         assert_eq!(cmds_on_load.fallback_seek_ms, None);

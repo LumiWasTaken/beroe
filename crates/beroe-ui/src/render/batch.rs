@@ -2,9 +2,11 @@
 
 use beroe_backend::{RenderMode, VideoRect};
 
+use crate::render::brand_mark::{brand_mark_rgba64, BRAND_MARK_SIZE};
 use crate::render::gl_api::{
-    GLint, GLuint, GlApi, GlError, GlFlavor, GL_ARRAY_BUFFER, GL_COLOR_BUFFER_BIT, GL_DYNAMIC_DRAW,
-    GL_ELEMENT_ARRAY_BUFFER, GL_RGBA, GL_SCISSOR_TEST, GL_STATIC_DRAW, GL_UNSIGNED_BYTE,
+    GLint, GLuint, GlApi, GlError, GlFlavor, GL_ARRAY_BUFFER, GL_BLEND, GL_COLOR_BUFFER_BIT,
+    GL_DYNAMIC_DRAW, GL_ELEMENT_ARRAY_BUFFER, GL_RGBA, GL_SCISSOR_TEST, GL_STATIC_DRAW,
+    GL_UNSIGNED_BYTE,
 };
 use crate::render::shaders::ShaderSuite;
 use crate::theme::{palette, CardMetrics, Color, LinearGradient, Rect};
@@ -12,6 +14,10 @@ use crate::{LOGICAL_CANVAS_HEIGHT, LOGICAL_CANVAS_WIDTH};
 
 // 4096 * 4 = 16,384 vertices, fitting within GLES 2.0 u16 element indices.
 pub const MAX_QUADS_PER_BATCH: usize = 4096;
+
+// Rotating VBO ring avoids mid-frame glBufferData TA pipeline flushes on PowerVR TBDR GPUs.
+const VBO_RING_COUNT: usize = 4;
+const VBO_RING_CAPACITY_FLOATS: usize = 262_144; // 1 MiB per ring slot
 
 const SDF_FLOATS_PER_VERTEX: usize = 30;
 const TEX_FLOATS_PER_VERTEX: usize = 14;
@@ -178,13 +184,22 @@ enum ActiveBatch {
 pub struct BatchRenderer {
     shaders: ShaderSuite,
     vao: Option<GLuint>,
-    vbo: GLuint,
+    vbo_ring: [GLuint; VBO_RING_COUNT],
+    vbo_ring_idx: usize,
+    vbo_float_offset: usize,
     ibo: GLuint,
     white_tex: GLuint,
+    brand_mark_tex: GLuint,
     sdf_vertices: Vec<f32>,
     tex_vertices: Vec<f32>,
     quad_count: usize,
     active_batch: ActiveBatch,
+    bound_program: GLuint,
+    enabled_attrib_count: u32,
+    blend_enabled: bool,
+    batch_opaque: bool,
+    active_tex_unit_zero: bool,
+    buffers_bound: bool,
     frame_config: FrameConfig,
     clip_stack: Vec<Rect>,
     stats: FrameStats,
@@ -202,7 +217,16 @@ impl BatchRenderer {
             gl.bind_vertex_array(vao);
         }
 
-        let vbo = gl.create_buffer();
+        let mut vbo_ring = [0u32; VBO_RING_COUNT];
+        for slot in &mut vbo_ring {
+            *slot = gl.create_buffer();
+            gl.bind_buffer(GL_ARRAY_BUFFER, *slot);
+            gl.buffer_alloc_bytes(
+                GL_ARRAY_BUFFER,
+                VBO_RING_CAPACITY_FLOATS * std::mem::size_of::<f32>(),
+                GL_DYNAMIC_DRAW,
+            );
+        }
         let ibo = gl.create_buffer();
 
         let mut indices = Vec::with_capacity(MAX_QUADS_PER_BATCH * 6);
@@ -234,7 +258,38 @@ impl BatchRenderer {
                 gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, 0);
             }
             gl.bind_buffer(GL_ARRAY_BUFFER, 0);
-            gl.delete_buffer(vbo);
+            for slot in vbo_ring {
+                gl.delete_buffer(slot);
+            }
+            gl.delete_buffer(ibo);
+            shaders.destroy(gl);
+            return Err(err);
+        }
+
+        let brand_mark_tex = gl.create_texture();
+        gl.bind_texture_2d(brand_mark_tex);
+        gl.set_texture_2d_linear_clamp();
+        if let Err(err) = gl.tex_image_2d(
+            GL_RGBA as GLint,
+            BRAND_MARK_SIZE,
+            BRAND_MARK_SIZE,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            Some(brand_mark_rgba64()),
+        ) {
+            gl.bind_texture_2d(0);
+            gl.delete_texture(brand_mark_tex);
+            gl.delete_texture(white_tex);
+            if vao.is_some() {
+                gl.unbind_vertex_array();
+                gl.delete_vertex_array(vao);
+            } else {
+                gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+            }
+            gl.bind_buffer(GL_ARRAY_BUFFER, 0);
+            for slot in vbo_ring {
+                gl.delete_buffer(slot);
+            }
             gl.delete_buffer(ibo);
             shaders.destroy(gl);
             return Err(err);
@@ -250,13 +305,22 @@ impl BatchRenderer {
         Ok(Self {
             shaders,
             vao,
-            vbo,
+            vbo_ring,
+            vbo_ring_idx: 0,
+            vbo_float_offset: 0,
             ibo,
             white_tex,
+            brand_mark_tex,
             sdf_vertices: Vec::with_capacity(1024 * SDF_FLOATS_PER_VERTEX),
             tex_vertices: Vec::with_capacity(2048 * TEX_FLOATS_PER_VERTEX),
             quad_count: 0,
             active_batch: ActiveBatch::None,
+            bound_program: 0,
+            enabled_attrib_count: 0,
+            blend_enabled: true,
+            batch_opaque: true,
+            active_tex_unit_zero: false,
+            buffers_bound: false,
             frame_config: FrameConfig::default(),
             clip_stack: Vec::with_capacity(8),
             stats: FrameStats::default(),
@@ -274,8 +338,18 @@ impl BatchRenderer {
     }
 
     #[inline]
+    pub const fn brand_mark_texture_id(&self) -> GLuint {
+        self.brand_mark_tex
+    }
+
+    #[inline]
     pub const fn stats(&self) -> FrameStats {
         self.stats
+    }
+
+    #[inline]
+    pub const fn is_video_active(&self) -> bool {
+        self.frame_config.video_active
     }
 
     pub fn begin_frame(&mut self, gl: &GlApi, config: FrameConfig) {
@@ -283,6 +357,14 @@ impl BatchRenderer {
         self.tex_vertices.clear();
         self.quad_count = 0;
         self.active_batch = ActiveBatch::None;
+        self.vbo_ring_idx = (self.vbo_ring_idx + 1) % VBO_RING_COUNT;
+        self.vbo_float_offset = 0;
+        self.bound_program = 0;
+        self.enabled_attrib_count = 0;
+        self.blend_enabled = true;
+        self.batch_opaque = true;
+        self.active_tex_unit_zero = false;
+        self.buffers_bound = false;
         self.clip_stack.clear();
         self.stats = FrameStats::default();
         self.frame_config = FrameConfig {
@@ -353,6 +435,10 @@ impl BatchRenderer {
             return;
         }
         self.flush(gl);
+        if !self.blend_enabled {
+            gl.enable(GL_BLEND);
+            self.blend_enabled = true;
+        }
         let gl_y = phys_h - y1;
         gl.enable(GL_SCISSOR_TEST);
         gl.scissor(x0, gl_y, w, h);
@@ -370,6 +456,10 @@ impl BatchRenderer {
             return;
         }
         self.flush(gl);
+        if !self.blend_enabled {
+            gl.enable(GL_BLEND);
+            self.blend_enabled = true;
+        }
         gl.enable(GL_SCISSOR_TEST);
         gl.scissor(sx, sy, sw, sh);
         gl.clear_color(0.0, 0.0, 0.0, 0.0);
@@ -416,8 +506,14 @@ impl BatchRenderer {
         } else {
             0.0
         };
-        let border_reach = spec.border_width + spec.glow_radius + 2.0;
-        let pad = shadow_reach.max(border_reach).max(1.5);
+        let border_reach = if spec.border_width > 0.001 || spec.glow_radius > 0.01 {
+            spec.border_width + spec.glow_radius + 2.0
+        } else {
+            0.0
+        };
+        let pad = shadow_reach
+            .max(border_reach)
+            .max(if spec.corner_radius > 0.05 { 1.0 } else { 0.0 });
 
         let lx0 = -half_w - pad;
         let ly0 = -half_h - pad;
@@ -435,7 +531,30 @@ impl BatchRenderer {
         let c_end = spec.fill.end_color.to_array();
         let c_border = spec.border_color.to_array();
         let c_glow = glow_color.to_array();
-        let g_dir = spec.fill.direction;
+        let [dx, dy] = spec.fill.direction;
+        let dir_len_sq = dx * dx + dy * dy;
+        let g_dir = if dir_len_sq > 1e-8 {
+            if (dir_len_sq - 1.0).abs() <= 1e-5 {
+                [dx, dy]
+            } else {
+                let inv = dir_len_sq.sqrt().recip();
+                [dx * inv, dy * inv]
+            }
+        } else {
+            [0.0, 0.0]
+        };
+
+        let quad_opaque = spec.corner_radius <= 0.05
+            && spec.shadow_alpha <= 0.001
+            && spec.glow_radius <= 0.01
+            && spec.border_width <= 0.01
+            && c_start[3] >= 0.999
+            && c_end[3] >= 0.999;
+        if self.quad_count == 0 {
+            self.batch_opaque = quad_opaque;
+        } else {
+            self.batch_opaque &= quad_opaque;
+        }
 
         for (sx, sy, lx, ly) in corners {
             self.sdf_vertices.extend_from_slice(&[
@@ -535,14 +654,38 @@ impl BatchRenderer {
         tint: Color,
         corner_radius: f32,
     ) {
-        let tex = if texture_id == 0 {
-            self.white_tex
-        } else {
-            texture_id
-        };
-        self.push_textured_quad_internal(gl, rect, uv, tex, tint, corner_radius, 0.0);
+        self.draw_textured_quad_with_format(gl, rect, uv, texture_id, tint, corner_radius, false);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_textured_quad_with_format(
+        &mut self,
+        gl: &GlApi,
+        rect: Rect,
+        uv: UvRect,
+        texture_id: GLuint,
+        tint: Color,
+        corner_radius: f32,
+        opaque_texels: bool,
+    ) {
+        let (tex, is_opaque_tex) = if texture_id == 0 {
+            (self.white_tex, true)
+        } else {
+            (texture_id, opaque_texels)
+        };
+        self.push_textured_quad_internal(
+            gl,
+            rect,
+            uv,
+            tex,
+            tint,
+            corner_radius,
+            0.0,
+            is_opaque_tex,
+        );
+    }
+
+    #[inline]
     pub fn draw_glyph_quad(
         &mut self,
         gl: &GlApi,
@@ -551,7 +694,7 @@ impl BatchRenderer {
         atlas_texture_id: GLuint,
         color: Color,
     ) {
-        self.push_textured_quad_internal(gl, rect, uv, atlas_texture_id, color, 0.0, 1.0);
+        self.push_textured_quad_internal(gl, rect, uv, atlas_texture_id, color, 0.0, 1.0, false);
     }
 
     pub fn draw_jellyfin_card(
@@ -610,75 +753,139 @@ impl BatchRenderer {
     pub fn flush(&mut self, gl: &GlApi) {
         if self.quad_count == 0 {
             self.active_batch = ActiveBatch::None;
+            self.batch_opaque = true;
             return;
         }
 
         let index_count = self.quad_count * 6;
         let vertex_count = self.quad_count * 4;
-        if self.vao.is_some() {
-            gl.bind_vertex_array(self.vao);
+        if !self.buffers_bound {
+            if self.vao.is_some() {
+                gl.bind_vertex_array(self.vao);
+            }
+            let active_vbo = self.vbo_ring[self.vbo_ring_idx];
+            gl.bind_buffer(GL_ARRAY_BUFFER, active_vbo);
+            gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, self.ibo);
+            self.buffers_bound = true;
         }
-        gl.bind_buffer(GL_ARRAY_BUFFER, self.vbo);
-        gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, self.ibo);
+
+        let need_blend = !self.batch_opaque;
+        if self.blend_enabled != need_blend {
+            if need_blend {
+                gl.enable(GL_BLEND);
+            } else {
+                gl.disable(GL_BLEND);
+            }
+            self.blend_enabled = need_blend;
+        }
 
         match self.active_batch {
             ActiveBatch::None => {}
             ActiveBatch::Sdf => {
-                gl.use_program(self.shaders.sdf.program);
-                gl.uniform_2f(
-                    self.shaders.sdf.u_canvas_size,
-                    self.frame_config.logical_width,
-                    self.frame_config.logical_height,
-                );
-                gl.buffer_data_f32(GL_ARRAY_BUFFER, &self.sdf_vertices, GL_DYNAMIC_DRAW);
+                if self.bound_program != self.shaders.sdf.program {
+                    gl.use_program(self.shaders.sdf.program);
+                    gl.uniform_2f(
+                        self.shaders.sdf.u_canvas_size,
+                        self.frame_config.logical_width,
+                        self.frame_config.logical_height,
+                    );
+                    self.bound_program = self.shaders.sdf.program;
+                }
+                let needed = self.sdf_vertices.len();
+                let base_float = if self.vbo_float_offset + needed <= VBO_RING_CAPACITY_FLOATS {
+                    let off = self.vbo_float_offset;
+                    gl.buffer_sub_data_f32(
+                        GL_ARRAY_BUFFER,
+                        off * std::mem::size_of::<f32>(),
+                        &self.sdf_vertices,
+                    );
+                    self.vbo_float_offset += needed;
+                    off
+                } else if needed <= VBO_RING_CAPACITY_FLOATS {
+                    gl.buffer_alloc_bytes(
+                        GL_ARRAY_BUFFER,
+                        VBO_RING_CAPACITY_FLOATS * std::mem::size_of::<f32>(),
+                        GL_DYNAMIC_DRAW,
+                    );
+                    gl.buffer_sub_data_f32(GL_ARRAY_BUFFER, 0, &self.sdf_vertices);
+                    self.vbo_float_offset = needed;
+                    0
+                } else {
+                    gl.buffer_data_f32(GL_ARRAY_BUFFER, &self.sdf_vertices, GL_DYNAMIC_DRAW);
+                    self.vbo_float_offset = VBO_RING_CAPACITY_FLOATS;
+                    0
+                };
 
-                gl.vertex_attrib_f32(0, 4, SDF_FLOATS_PER_VERTEX, 0);
-                gl.vertex_attrib_f32(1, 4, SDF_FLOATS_PER_VERTEX, 4);
-                gl.vertex_attrib_f32(2, 4, SDF_FLOATS_PER_VERTEX, 8);
-                gl.vertex_attrib_f32(3, 4, SDF_FLOATS_PER_VERTEX, 12);
-                gl.vertex_attrib_f32(4, 4, SDF_FLOATS_PER_VERTEX, 16);
-                gl.vertex_attrib_f32(5, 4, SDF_FLOATS_PER_VERTEX, 20);
-                gl.vertex_attrib_f32(6, 2, SDF_FLOATS_PER_VERTEX, 24);
-                gl.vertex_attrib_f32(7, 4, SDF_FLOATS_PER_VERTEX, 26);
+                self.set_enabled_attribs(gl, 8);
+                gl.vertex_attrib_pointer_f32(0, 4, SDF_FLOATS_PER_VERTEX, base_float);
+                gl.vertex_attrib_pointer_f32(1, 4, SDF_FLOATS_PER_VERTEX, base_float + 4);
+                gl.vertex_attrib_pointer_f32(2, 4, SDF_FLOATS_PER_VERTEX, base_float + 8);
+                gl.vertex_attrib_pointer_f32(3, 4, SDF_FLOATS_PER_VERTEX, base_float + 12);
+                gl.vertex_attrib_pointer_f32(4, 4, SDF_FLOATS_PER_VERTEX, base_float + 16);
+                gl.vertex_attrib_pointer_f32(5, 4, SDF_FLOATS_PER_VERTEX, base_float + 20);
+                gl.vertex_attrib_pointer_f32(6, 2, SDF_FLOATS_PER_VERTEX, base_float + 24);
+                gl.vertex_attrib_pointer_f32(7, 4, SDF_FLOATS_PER_VERTEX, base_float + 26);
 
                 gl.draw_elements_triangles_u16(index_count);
-
-                for slot in 0..=7 {
-                    gl.disable_vertex_attrib(slot);
-                }
                 self.sdf_vertices.clear();
             }
             ActiveBatch::Textured(tex_id) => {
-                gl.use_program(self.shaders.textured.program);
-                gl.uniform_2f(
-                    self.shaders.textured.u_canvas_size,
-                    self.frame_config.logical_width,
-                    self.frame_config.logical_height,
-                );
-                gl.uniform_1i(self.shaders.textured.u_tex, 0);
-                gl.uniform_1f(
-                    self.shaders.textured.u_glyph_red_channel,
-                    if gl.glyph_atlas_uses_red_channel() {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                );
-                gl.active_texture_unit(0);
+                if self.bound_program != self.shaders.textured.program {
+                    gl.use_program(self.shaders.textured.program);
+                    gl.uniform_2f(
+                        self.shaders.textured.u_canvas_size,
+                        self.frame_config.logical_width,
+                        self.frame_config.logical_height,
+                    );
+                    gl.uniform_1i(self.shaders.textured.u_tex, 0);
+                    gl.uniform_1f(
+                        self.shaders.textured.u_glyph_red_channel,
+                        if gl.glyph_atlas_uses_red_channel() {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                    );
+                    self.bound_program = self.shaders.textured.program;
+                }
+                if !self.active_tex_unit_zero {
+                    gl.active_texture_unit(0);
+                    self.active_tex_unit_zero = true;
+                }
                 gl.bind_texture_2d(tex_id);
 
-                gl.buffer_data_f32(GL_ARRAY_BUFFER, &self.tex_vertices, GL_DYNAMIC_DRAW);
+                let needed = self.tex_vertices.len();
+                let base_float = if self.vbo_float_offset + needed <= VBO_RING_CAPACITY_FLOATS {
+                    let off = self.vbo_float_offset;
+                    gl.buffer_sub_data_f32(
+                        GL_ARRAY_BUFFER,
+                        off * std::mem::size_of::<f32>(),
+                        &self.tex_vertices,
+                    );
+                    self.vbo_float_offset += needed;
+                    off
+                } else if needed <= VBO_RING_CAPACITY_FLOATS {
+                    gl.buffer_alloc_bytes(
+                        GL_ARRAY_BUFFER,
+                        VBO_RING_CAPACITY_FLOATS * std::mem::size_of::<f32>(),
+                        GL_DYNAMIC_DRAW,
+                    );
+                    gl.buffer_sub_data_f32(GL_ARRAY_BUFFER, 0, &self.tex_vertices);
+                    self.vbo_float_offset = needed;
+                    0
+                } else {
+                    gl.buffer_data_f32(GL_ARRAY_BUFFER, &self.tex_vertices, GL_DYNAMIC_DRAW);
+                    self.vbo_float_offset = VBO_RING_CAPACITY_FLOATS;
+                    0
+                };
 
-                gl.vertex_attrib_f32(0, 4, TEX_FLOATS_PER_VERTEX, 0);
-                gl.vertex_attrib_f32(1, 4, TEX_FLOATS_PER_VERTEX, 4);
-                gl.vertex_attrib_f32(2, 4, TEX_FLOATS_PER_VERTEX, 8);
-                gl.vertex_attrib_f32(3, 2, TEX_FLOATS_PER_VERTEX, 12);
+                self.set_enabled_attribs(gl, 4);
+                gl.vertex_attrib_pointer_f32(0, 4, TEX_FLOATS_PER_VERTEX, base_float);
+                gl.vertex_attrib_pointer_f32(1, 4, TEX_FLOATS_PER_VERTEX, base_float + 4);
+                gl.vertex_attrib_pointer_f32(2, 4, TEX_FLOATS_PER_VERTEX, base_float + 8);
+                gl.vertex_attrib_pointer_f32(3, 2, TEX_FLOATS_PER_VERTEX, base_float + 12);
 
                 gl.draw_elements_triangles_u16(index_count);
-
-                for slot in 0..=3 {
-                    gl.disable_vertex_attrib(slot);
-                }
                 self.tex_vertices.clear();
             }
         }
@@ -687,11 +894,20 @@ impl BatchRenderer {
         self.stats.vertices_submitted += vertex_count;
         self.quad_count = 0;
         self.active_batch = ActiveBatch::None;
+        self.batch_opaque = true;
     }
 
     pub fn end_frame(&mut self, gl: &GlApi) -> FrameStats {
         self.flush(gl);
         self.clip_stack.clear();
+        self.set_enabled_attribs(gl, 0);
+        if !self.blend_enabled {
+            gl.enable(GL_BLEND);
+            self.blend_enabled = true;
+        }
+        self.bound_program = 0;
+        self.active_tex_unit_zero = false;
+        self.buffers_bound = false;
         // Reset GL state before handing the context back to libmpv.
         gl.disable(GL_SCISSOR_TEST);
         gl.use_program(0);
@@ -707,6 +923,14 @@ impl BatchRenderer {
     }
 
     pub fn destroy(&mut self, gl: &GlApi) {
+        self.set_enabled_attribs(gl, 0);
+        if !self.blend_enabled {
+            gl.enable(GL_BLEND);
+            self.blend_enabled = true;
+        }
+        self.bound_program = 0;
+        self.active_tex_unit_zero = false;
+        self.buffers_bound = false;
         gl.use_program(0);
         // Unbind VAO before deleting IBO so Core Profile drivers do not mutate a bound VAO.
         if self.vao.is_some() {
@@ -718,14 +942,31 @@ impl BatchRenderer {
         }
         gl.bind_buffer(GL_ARRAY_BUFFER, 0);
         self.shaders.destroy(gl);
+        gl.delete_texture(self.brand_mark_tex);
         gl.delete_texture(self.white_tex);
-        gl.delete_buffer(self.vbo);
+        for slot in &mut self.vbo_ring {
+            gl.delete_buffer(*slot);
+            *slot = 0;
+        }
         gl.delete_buffer(self.ibo);
+        self.brand_mark_tex = 0;
         self.white_tex = 0;
-        self.vbo = 0;
         self.ibo = 0;
     }
 
+    #[inline]
+    fn set_enabled_attribs(&mut self, gl: &GlApi, target_count: u32) {
+        while self.enabled_attrib_count < target_count {
+            gl.enable_vertex_attrib(self.enabled_attrib_count);
+            self.enabled_attrib_count += 1;
+        }
+        while self.enabled_attrib_count > target_count {
+            self.enabled_attrib_count -= 1;
+            gl.disable_vertex_attrib(self.enabled_attrib_count);
+        }
+    }
+
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn push_textured_quad_internal(
         &mut self,
@@ -736,6 +977,7 @@ impl BatchRenderer {
         color: Color,
         corner_radius: f32,
         tex_mode: f32,
+        opaque_texels: bool,
     ) {
         if !rect.is_non_empty() || color.a <= 0.0005 {
             return;
@@ -744,6 +986,14 @@ impl BatchRenderer {
         if self.active_batch != desired || self.quad_count >= MAX_QUADS_PER_BATCH {
             self.flush(gl);
             self.active_batch = desired;
+        }
+
+        let quad_opaque =
+            tex_mode < 0.5 && opaque_texels && color.a >= 0.999 && corner_radius <= 0.05;
+        if self.quad_count == 0 {
+            self.batch_opaque = quad_opaque;
+        } else {
+            self.batch_opaque &= quad_opaque;
         }
 
         let half_w = rect.width * 0.5;
@@ -942,5 +1192,58 @@ mod tests {
         assert!(!st.deleted_buffer_while_vao_bound);
         assert!(st.live_vaos.is_empty());
         assert!(st.live_buffers.is_empty());
+        assert!(st.live_textures.is_empty());
+    }
+
+    #[test]
+    fn disables_gl_blend_for_opaque_unrounded_batches_and_reenables_for_translucent() {
+        let (gl, state) = GlApi::headless_mock(GlFlavor::Gles2);
+        let mut batch = BatchRenderer::new(&gl).unwrap();
+
+        batch.begin_frame(&gl, FrameConfig::default());
+        assert!(state.lock().unwrap().blend_enabled);
+
+        // Opaque Rgb565 backdrop with corner_radius = 0.0 -> GL_BLEND disabled.
+        batch.draw_textured_quad_with_format(
+            &gl,
+            Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            UvRect::FULL,
+            42,
+            Color::new(0.15, 0.15, 0.15, 1.0),
+            0.0,
+            true,
+        );
+        batch.flush(&gl);
+        assert!(!state.lock().unwrap().blend_enabled);
+
+        // Rounded Rgb565 poster -> GL_BLEND re-enabled for corner AA.
+        batch.draw_textured_quad_with_format(
+            &gl,
+            Rect::new(96.0, 200.0, 300.0, 450.0),
+            UvRect::FULL,
+            43,
+            Color::new(1.0, 1.0, 1.0, 1.0),
+            4.0,
+            true,
+        );
+        batch.flush(&gl);
+        assert!(state.lock().unwrap().blend_enabled);
+
+        // Opaque sharp SDF quad -> GL_BLEND disabled, then restored on end_frame.
+        batch.draw_solid_rect(
+            &gl,
+            Rect::new(0.0, 0.0, 400.0, 60.0),
+            palette::BG_CARD_SURFACE,
+            0.0,
+        );
+        let stats = batch.end_frame(&gl);
+        assert_eq!(stats.draw_calls, 3);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.opaque_draw_calls, 2);
+            assert!(st.blend_enabled);
+        }
+
+        batch.destroy(&gl);
     }
 }

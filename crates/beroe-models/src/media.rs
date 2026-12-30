@@ -852,10 +852,15 @@ pub struct MediaItem {
 
     pub primary_image_tag: Option<String>,
     pub primary_image_aspect_ratio: Option<f32>,
+    pub parent_primary_image_item_id: Option<String>,
+    pub parent_primary_image_tag: Option<String>,
+    pub album_id: Option<String>,
+    pub album_primary_image_tag: Option<String>,
     pub backdrop_image_tags: Vec<String>,
     pub parent_backdrop_item_id: Option<String>,
     pub parent_backdrop_image_tags: Vec<String>,
     pub thumb_image_tag: Option<String>,
+    pub series_thumb_image_tag: Option<String>,
     pub parent_thumb_item_id: Option<String>,
     pub parent_thumb_image_tag: Option<String>,
     pub logo_image_tag: Option<String>,
@@ -1000,6 +1005,8 @@ impl<'de> Deserialize<'de> for MediaItem {
             parent_backdrop_image_tags: Vec<String>,
             #[serde(default, alias = "ThumbImageTag")]
             thumb_image_tag: Option<String>,
+            #[serde(default, alias = "SeriesThumbImageTag")]
+            series_thumb_image_tag: Option<String>,
             #[serde(default, alias = "ParentThumbItemId")]
             parent_thumb_item_id: Option<String>,
             #[serde(default, alias = "ParentThumbImageTag")]
@@ -1014,6 +1021,14 @@ impl<'de> Deserialize<'de> for MediaItem {
             banner_image_tag: Option<String>,
             #[serde(default, alias = "SeriesPrimaryImageTag")]
             series_primary_image_tag: Option<String>,
+            #[serde(default, alias = "ParentPrimaryImageItemId")]
+            parent_primary_image_item_id: Option<String>,
+            #[serde(default, alias = "ParentPrimaryImageTag")]
+            parent_primary_image_tag: Option<String>,
+            #[serde(default, alias = "AlbumId")]
+            album_id: Option<String>,
+            #[serde(default, alias = "AlbumPrimaryImageTag")]
+            album_primary_image_tag: Option<String>,
 
             #[serde(default)]
             primary_blurhash: Option<String>,
@@ -1072,18 +1087,20 @@ impl<'de> Deserialize<'de> for MediaItem {
                     .find(|s| !s.trim().is_empty())
             })
             .map(String::as_str);
+        let p_tag = primary_image_tag
+            .as_deref()
+            .or_else(|| non_empty_trimmed(raw.series_primary_image_tag.as_deref()))
+            .or_else(|| non_empty_trimmed(raw.parent_primary_image_tag.as_deref()))
+            .or_else(|| non_empty_trimmed(raw.album_primary_image_tag.as_deref()));
         let t_tag = thumb_image_tag
             .as_deref()
+            .or_else(|| non_empty_trimmed(raw.series_thumb_image_tag.as_deref()))
             .or_else(|| non_empty_trimmed(raw.parent_thumb_image_tag.as_deref()));
         let l_tag = logo_image_tag
             .as_deref()
             .or_else(|| non_empty_trimmed(raw.parent_logo_image_tag.as_deref()));
 
-        let primary_blurhash = resolve_hash(
-            raw.primary_blurhash,
-            "Primary",
-            primary_image_tag.as_deref(),
-        );
+        let primary_blurhash = resolve_hash(raw.primary_blurhash, "Primary", p_tag);
         let backdrop_blurhash = resolve_hash(raw.backdrop_blurhash, "Backdrop", bg_tag);
         let thumb_blurhash = resolve_hash(raw.thumb_blurhash, "Thumb", t_tag);
         let logo_blurhash = resolve_hash(raw.logo_blurhash, "Logo", l_tag);
@@ -1131,10 +1148,15 @@ impl<'de> Deserialize<'de> for MediaItem {
             primary_image_aspect_ratio: raw
                 .primary_image_aspect_ratio
                 .filter(|v| v.is_finite() && *v > 0.0),
+            parent_primary_image_item_id: raw.parent_primary_image_item_id,
+            parent_primary_image_tag: raw.parent_primary_image_tag,
+            album_id: raw.album_id,
+            album_primary_image_tag: raw.album_primary_image_tag,
             backdrop_image_tags: raw.backdrop_image_tags,
             parent_backdrop_item_id: raw.parent_backdrop_item_id,
             parent_backdrop_image_tags: raw.parent_backdrop_image_tags,
             thumb_image_tag,
+            series_thumb_image_tag: raw.series_thumb_image_tag,
             parent_thumb_item_id: raw.parent_thumb_item_id,
             parent_thumb_image_tag: raw.parent_thumb_image_tag,
             logo_image_tag,
@@ -1255,18 +1277,47 @@ impl MediaItem {
         Some((parent_id, tag))
     }
 
-    pub fn best_landscape_source(&self) -> Option<(&str, ImageType, &str)> {
+    pub fn best_poster_source(&self) -> Option<(&str, ImageType, &str)> {
         let own_id = non_empty_trimmed(Some(self.id.as_str()));
-        if self.kind == MediaItemKind::Episode {
-            if let (Some(id), Some(tag)) =
-                (own_id, non_empty_trimmed(self.primary_image_tag.as_deref()))
-            {
-                return Some((id, ImageType::Primary, tag));
-            }
+        let series_poster = non_empty_trimmed(self.series_id.as_deref())
+            .zip(non_empty_trimmed(self.series_primary_image_tag.as_deref()))
+            .map(|(id, tag)| (id, ImageType::Primary, tag));
+        let parent_poster = non_empty_trimmed(self.parent_primary_image_item_id.as_deref())
+            .zip(non_empty_trimmed(self.parent_primary_image_tag.as_deref()))
+            .map(|(id, tag)| (id, ImageType::Primary, tag));
+        let own_primary = own_id
+            .zip(non_empty_trimmed(self.primary_image_tag.as_deref()))
+            .map(|(id, tag)| (id, ImageType::Primary, tag));
+        let album_poster = non_empty_trimmed(self.album_id.as_deref())
+            .zip(non_empty_trimmed(self.album_primary_image_tag.as_deref()))
+            .map(|(id, tag)| (id, ImageType::Primary, tag));
+
+        if self.kind == MediaItemKind::Episode
+            || self.primary_image_aspect_ratio.is_some_and(|ar| ar > 1.05)
+        {
+            series_poster
+                .or(parent_poster)
+                .or(own_primary)
+                .or(album_poster)
+        } else {
+            own_primary
+                .or(series_poster)
+                .or(parent_poster)
+                .or(album_poster)
         }
+    }
+
+    pub fn best_prefer_thumb_source(&self) -> Option<(&str, ImageType, &str)> {
+        let own_id = non_empty_trimmed(Some(self.id.as_str()));
         if let (Some(id), Some(tag)) = (own_id, non_empty_trimmed(self.thumb_image_tag.as_deref()))
         {
             return Some((id, ImageType::Thumb, tag));
+        }
+        if let (Some(sid), Some(tag)) = (
+            non_empty_trimmed(self.series_id.as_deref()),
+            non_empty_trimmed(self.series_thumb_image_tag.as_deref()),
+        ) {
+            return Some((sid, ImageType::Thumb, tag));
         }
         if let (Some(pid), Some(tag)) = (
             non_empty_trimmed(self.parent_thumb_item_id.as_deref()),
@@ -1277,10 +1328,40 @@ impl MediaItem {
         if let Some((bid, tag)) = self.best_backdrop_source() {
             return Some((bid, ImageType::Backdrop, tag));
         }
-        match (own_id, non_empty_trimmed(self.primary_image_tag.as_deref())) {
-            (Some(id), Some(tag)) => Some((id, ImageType::Primary, tag)),
-            _ => None,
+        if let (Some(id), Some(tag)) =
+            (own_id, non_empty_trimmed(self.primary_image_tag.as_deref()))
+        {
+            return Some((id, ImageType::Primary, tag));
         }
+        if let (Some(pid), Some(tag)) = (
+            non_empty_trimmed(self.parent_primary_image_item_id.as_deref()),
+            non_empty_trimmed(self.parent_primary_image_tag.as_deref()),
+        ) {
+            return Some((pid, ImageType::Primary, tag));
+        }
+        if let (Some(sid), Some(tag)) = (
+            non_empty_trimmed(self.series_id.as_deref()),
+            non_empty_trimmed(self.series_primary_image_tag.as_deref()),
+        ) {
+            return Some((sid, ImageType::Primary, tag));
+        }
+        non_empty_trimmed(self.album_id.as_deref())
+            .zip(non_empty_trimmed(self.album_primary_image_tag.as_deref()))
+            .map(|(aid, tag)| (aid, ImageType::Primary, tag))
+    }
+
+    pub fn best_landscape_source(&self) -> Option<(&str, ImageType, &str)> {
+        if self.kind == MediaItemKind::Episode
+            && self.primary_image_aspect_ratio.is_none_or(|ar| ar >= 1.0)
+        {
+            if let (Some(id), Some(tag)) = (
+                non_empty_trimmed(Some(self.id.as_str())),
+                non_empty_trimmed(self.primary_image_tag.as_deref()),
+            ) {
+                return Some((id, ImageType::Primary, tag));
+            }
+        }
+        self.best_prefer_thumb_source()
     }
 
     pub fn primary_video_stream(&self) -> Option<&MediaStream> {
@@ -1500,4 +1581,51 @@ pub struct ItemDetailBundle {
     pub episodes: Vec<MediaItem>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub similar: Vec<MediaItem>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poster_and_prefer_thumb_helpers_resolve_inherited_series_and_parent_art() {
+        let raw = r#"{
+            "Id": "ep-9",
+            "Name": "Beyond the Clouds",
+            "Type": "Episode",
+            "SeriesId": "ser-42",
+            "SeriesPrimaryImageTag": "ser-poster-tag",
+            "SeriesThumbImageTag": "ser-thumb-tag",
+            "PrimaryImageAspectRatio": 1.7777778,
+            "ImageTags": {"Primary": "ep-frame-grab"},
+            "ParentBackdropItemId": "ser-42",
+            "ParentBackdropImageTags": ["ser-bg-tag"]
+        }"#;
+        let ep: MediaItem = serde_json::from_str(raw).unwrap();
+
+        assert_eq!(
+            ep.best_poster_source(),
+            Some(("ser-42", ImageType::Primary, "ser-poster-tag"))
+        );
+        assert_eq!(
+            ep.best_prefer_thumb_source(),
+            Some(("ser-42", ImageType::Thumb, "ser-thumb-tag"))
+        );
+        assert_eq!(
+            ep.best_landscape_source(),
+            Some(("ep-9", ImageType::Primary, "ep-frame-grab"))
+        );
+
+        let poster_only_next_up = MediaItem {
+            id: "ep-10".to_string(),
+            kind: MediaItemKind::Episode,
+            series_id: Some("ser-anime".to_string()),
+            series_primary_image_tag: Some("anime-cover".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            poster_only_next_up.best_prefer_thumb_source(),
+            Some(("ser-anime", ImageType::Primary, "anime-cover"))
+        );
+    }
 }

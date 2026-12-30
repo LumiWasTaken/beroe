@@ -32,13 +32,13 @@ attribute vec4 a_border_color;
 attribute vec2 a_grad_dir;
 attribute vec4 a_glow_color;
 
-varying vec4 v_local_half;
-varying vec4 v_radii_fx;
-varying vec4 v_shadow_grad;
-varying vec4 v_color_start;
-varying vec4 v_color_end;
-varying vec4 v_border_color;
-varying vec4 v_glow_color;
+varying mediump vec4 v_local_half;
+varying mediump vec4 v_radii_fx;
+varying mediump vec4 v_shadow_grad;
+varying lowp vec4 v_color_start;
+varying lowp vec4 v_color_end;
+varying lowp vec4 v_border_color;
+varying lowp vec4 v_glow_color;
 
 void main() {
     vec2 ndc = vec2(
@@ -58,23 +58,20 @@ void main() {
 "#;
 
 pub const SDF_RECT_FRAG_GLSL_100: &str = r#"#version 100
-#ifdef GL_FRAGMENT_PRECISION_HIGH
-precision highp float;
-#else
 precision mediump float;
-#endif
 
-varying vec4 v_local_half;
-varying vec4 v_radii_fx;
-varying vec4 v_shadow_grad;
-varying vec4 v_color_start;
-varying vec4 v_color_end;
-varying vec4 v_border_color;
-varying vec4 v_glow_color;
+varying mediump vec4 v_local_half;
+varying mediump vec4 v_radii_fx;
+varying mediump vec4 v_shadow_grad;
+varying lowp vec4 v_color_start;
+varying lowp vec4 v_color_end;
+varying lowp vec4 v_border_color;
+varying lowp vec4 v_glow_color;
 
 float sd_round_box(vec2 p, vec2 half_size, float radius) {
     vec2 q = abs(p) - half_size + vec2(radius);
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - radius;
+    float outside = (q.x > 0.0 && q.y > 0.0) ? length(q) : max(q.x, q.y);
+    return outside - radius;
 }
 
 vec4 blend_over_pm(vec4 src_straight, vec4 dst_pm) {
@@ -93,7 +90,30 @@ void main() {
     float shadow_alpha = v_shadow_grad.y;
     vec2 grad_dir = v_shadow_grad.zw;
 
+    // Fast path for plain solid/gradient quads with no shadow, border, or outer glow.
+    if (shadow_alpha <= 0.001 && glow_r <= 0.01 && border_w <= 0.01) {
+        lowp vec4 base_col = v_color_start;
+        float g_manhattan = abs(grad_dir.x) + abs(grad_dir.y);
+        if (g_manhattan > 0.001) {
+            vec2 norm_p = p / max(half_size, vec2(0.5));
+            float t = clamp(dot(norm_p, grad_dir) * 0.5 + 0.5, 0.0, 1.0);
+            base_col = mix(v_color_start, v_color_end, t);
+        }
+        if (radius > 0.05) {
+            float d_fast = sd_round_box(p, half_size, radius);
+            base_col.a *= clamp(0.5 - d_fast * 0.77, 0.0, 1.0);
+        }
+        gl_FragColor = vec4(base_col.rgb * base_col.a, base_col.a);
+        return;
+    }
+
     float d = sd_round_box(p, half_size, radius);
+    lowp float max_fill_a = max(v_color_start.a, v_color_end.a);
+    if (d < -0.65 && shadow_alpha <= 0.001 && max_fill_a <= 0.001) {
+        gl_FragColor = vec4(0.0);
+        return;
+    }
+
     vec4 accum_pm = vec4(0.0);
 
     if (shadow_alpha > 0.001) {
@@ -111,15 +131,14 @@ void main() {
         accum_pm = blend_over_pm(vec4(v_glow_color.rgb, glow_a), accum_pm);
     }
 
-    float fill_cov = 1.0 - smoothstep(-0.65, 0.65, d);
-    if (fill_cov > 0.001) {
-        float dir_len = length(grad_dir);
+    if (max_fill_a > 0.001 && d < 0.65) {
+        float fill_cov = clamp(0.5 - d * 0.77, 0.0, 1.0);
         float t = 0.0;
-        if (dir_len > 0.001) {
+        if (abs(grad_dir.x) + abs(grad_dir.y) > 0.001) {
             vec2 norm_p = p / max(half_size, vec2(0.5));
-            t = clamp(dot(norm_p, grad_dir / dir_len) * 0.5 + 0.5, 0.0, 1.0);
+            t = clamp(dot(norm_p, grad_dir) * 0.5 + 0.5, 0.0, 1.0);
         }
-        vec4 fill_col = mix(v_color_start, v_color_end, t);
+        lowp vec4 fill_col = mix(v_color_start, v_color_end, t);
         fill_col.a *= fill_cov;
         accum_pm = blend_over_pm(fill_col, accum_pm);
     }
@@ -132,11 +151,7 @@ void main() {
         accum_pm = blend_over_pm(stroke, accum_pm);
     }
 
-    if (accum_pm.a <= 0.0005) {
-        gl_FragColor = vec4(0.0);
-    } else {
-        gl_FragColor = vec4(accum_pm.rgb / accum_pm.a, accum_pm.a);
-    }
+    gl_FragColor = accum_pm;
 }
 "#;
 
@@ -150,10 +165,10 @@ attribute vec4 a_color;
 attribute vec4 a_local_half;
 attribute vec2 a_params;
 
-varying vec2 v_uv;
-varying vec4 v_color;
-varying vec4 v_local_half;
-varying vec2 v_params;
+varying highp vec2 v_uv;
+varying lowp vec4 v_color;
+varying mediump vec4 v_local_half;
+varying mediump vec2 v_params;
 
 void main() {
     vec2 ndc = vec2(
@@ -171,39 +186,39 @@ void main() {
 
 /// `v_params.x`: corner radius in px (`0.0` disables clip); `v_params.y > 0.5`: single-channel glyph mask.
 pub const TEXTURED_QUAD_FRAG_GLSL_100: &str = r#"#version 100
-#ifdef GL_FRAGMENT_PRECISION_HIGH
-precision highp float;
-#else
 precision mediump float;
+
+#ifndef GLYPH_ALPHA
+#define GLYPH_ALPHA(t) ((t).a)
 #endif
 
 uniform sampler2D u_tex;
-uniform float u_glyph_red_channel;
 
-varying vec2 v_uv;
-varying vec4 v_color;
-varying vec4 v_local_half;
-varying vec2 v_params;
+varying highp vec2 v_uv;
+varying lowp vec4 v_color;
+varying mediump vec4 v_local_half;
+varying mediump vec2 v_params;
 
 void main() {
-    vec4 texel = texture2D(u_tex, v_uv);
-    vec4 out_col;
+    lowp vec4 texel = texture2D(u_tex, v_uv);
     if (v_params.y > 0.5) {
-        float cov = mix(texel.a, texel.r, u_glyph_red_channel);
-        out_col = vec4(v_color.rgb, v_color.a * cov);
-    } else {
-        out_col = texel * v_color;
+        lowp float a = v_color.a * GLYPH_ALPHA(texel);
+        gl_FragColor = vec4(v_color.rgb * a, a);
+        return;
     }
 
-    float radius = v_params.x;
+    lowp vec4 out_col = texel * v_color;
+    mediump float radius = v_params.x;
     if (radius > 0.05) {
-        vec2 half_size = v_local_half.zw;
-        float r = min(radius, min(half_size.x, half_size.y));
-        vec2 q = abs(v_local_half.xy) - half_size + vec2(r);
-        float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
-        out_col.a *= 1.0 - smoothstep(-0.65, 0.65, d);
+        mediump vec2 half_size = v_local_half.zw;
+        mediump float r = min(radius, min(half_size.x, half_size.y));
+        mediump vec2 q = abs(v_local_half.xy) - half_size + vec2(r);
+        if (q.x > 0.0 && q.y > 0.0) {
+            out_col.a *= clamp(0.5 - (length(q) - r) * 0.77, 0.0, 1.0);
+        }
     }
 
+    out_col.rgb *= out_col.a;
     gl_FragColor = out_col;
 }
 "#;
@@ -213,7 +228,7 @@ pub fn adapt_glsl_source(source_glsl_100: &str, stage: ShaderStage, target: Glsl
         return source_glsl_100.to_string();
     }
 
-    let mut out = String::with_capacity(source_glsl_100.len() + 224);
+    let mut out = String::with_capacity(source_glsl_100.len() + 256);
     match target {
         GlslTarget::Gles100 => unreachable!(),
         GlslTarget::Desktop120 => {
@@ -231,7 +246,7 @@ pub fn adapt_glsl_source(source_glsl_100: &str, stage: ShaderStage, target: Glsl
                 }
                 ShaderStage::Fragment => {
                     out.push_str(
-                        "#define varying in\n#define texture2D texture\nout vec4 frag_color;\n#define gl_FragColor frag_color\n",
+                        "#define varying in\n#define texture2D texture\n#define GLYPH_ALPHA(t) ((t).r)\nout vec4 frag_color;\n#define gl_FragColor frag_color\n",
                     );
                 }
             }
@@ -393,9 +408,7 @@ mod tests {
             );
         }
         for frag_src in [SDF_RECT_FRAG_GLSL_100, TEXTURED_QUAD_FRAG_GLSL_100] {
-            assert!(frag_src.contains(
-                "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif"
-            ));
+            assert!(frag_src.contains("precision mediump float;"));
         }
     }
 

@@ -9,7 +9,7 @@ use beroe_backend::{
 use beroe_core::CoreRuntime;
 use beroe_models::{AppAction, CoreEvent, PlaybackPlan, UserSettings};
 use beroe_ui::{
-    FrameConfig, GlApi, UiApp, UiRenderer, LOGICAL_CANVAS_HEIGHT, LOGICAL_CANVAS_WIDTH,
+    FrameConfig, GlApi, ScreenId, UiApp, UiRenderer, LOGICAL_CANVAS_HEIGHT, LOGICAL_CANVAS_WIDTH,
     PLAYBACK_TEXTURE_FLOOR_BYTES, TV_TEXTURE_VRAM_BUDGET_BYTES,
 };
 use beroe_webos::{
@@ -23,9 +23,14 @@ struct WebOsVideoPlayer {
 }
 
 impl WebOsVideoPlayer {
-    fn open(exported_window_id: Option<String>, services: &WebOsPlatformServices) -> Self {
+    fn open(
+        exported_window_id: Option<String>,
+        surface_size: (u32, u32),
+        services: &WebOsPlatformServices,
+    ) -> Self {
         let inner: Box<dyn VideoPlayerBackend> = match WebOsNdlBackend::new(exported_window_id) {
-            Ok(ndl) => {
+            Ok(mut ndl) => {
+                ndl.set_surface_size(surface_size.0, surface_size.1);
                 services.log(LogLevel::Info, "player", "libNDL_media.so.1 backend ready");
                 Box::new(ndl)
             }
@@ -128,6 +133,9 @@ fn trim_ui_textures(ui: &mut UiApp, target_bytes: usize) {
 
 fn main() -> ExitCode {
     let app_id = ensure_webos_app_id_env(DEFAULT_WEBOS_APP_ID);
+    if std::env::var_os("APP_ID").is_none() {
+        std::env::set_var("APP_ID", &app_id);
+    }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -159,9 +167,17 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let use_720p_surface = std::env::var("BEROE_WEBOS_1080P")
+        .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
+        .unwrap_or(true);
+    let (surf_w, surf_h) = if use_720p_surface {
+        (1280, 720)
+    } else {
+        (LOGICAL_CANVAS_WIDTH, LOGICAL_CANVAS_HEIGHT)
+    };
     let window_cfg = WebOsWindowConfig {
-        width: LOGICAL_CANVAS_WIDTH,
-        height: LOGICAL_CANVAS_HEIGHT,
+        width: surf_w,
+        height: surf_h,
         ..WebOsWindowConfig::default()
     };
     let mut window = match WebOsSdlWindow::open(&window_cfg) {
@@ -200,7 +216,8 @@ fn main() -> ExitCode {
         ),
     );
 
-    let mut player = WebOsVideoPlayer::open(exported_id, &services);
+    let (init_w, init_h) = window.drawable_size();
+    let mut player = WebOsVideoPlayer::open(exported_id, (init_w, init_h), &services);
 
     let ui_renderer = match GlApi::load_with(|sym| window.gl_get_proc_address(sym))
         .and_then(|gl| UiRenderer::new(gl, TV_TEXTURE_VRAM_BUDGET_BYTES))
@@ -237,18 +254,25 @@ fn main() -> ExitCode {
     };
 
     let mut ui = UiApp::new(ui_renderer, runtime.settings().clone());
+    ui.textures_mut().set_max_uploads_per_frame(1);
     ui.set_render_mode(player.render_mode());
     ui.bootstrap_saved_accounts(runtime.saved_accounts());
 
-    let (init_w, init_h) = window.drawable_size();
     let mut input_translator = WebOsInputTranslator::new(init_w, init_h);
     let mut input_events = Vec::with_capacity(32);
-    let mut text_input_active = ui.is_text_input_active();
+    let mut native_osk_requested = false;
+    let mut text_input_active = if window.is_webos_sdl() {
+        false
+    } else {
+        ui.is_text_input_active()
+    };
     if text_input_active {
         window.set_text_input_active(true);
     }
     let mut cursor_visible: Option<bool> = None;
     let mut last_tick = Instant::now();
+    let mut active_render_sec: f32 = 0.25;
+    let mut clock_redraw_accum_sec: f32 = 0.0;
 
     loop {
         let now = Instant::now();
@@ -270,6 +294,7 @@ fn main() -> ExitCode {
             cursor_visible = Some(show_cursor);
         }
 
+        let had_input = !input_events.is_empty();
         for ev in input_events.drain(..) {
             if matches!(ev, InputEvent::AppVisibilityChanged { visible: false }) {
                 let _ = input_translator.on_pointer_leave();
@@ -300,6 +325,8 @@ fn main() -> ExitCode {
         }
         let step = runtime.step(actions, &mut player);
 
+        let had_core_or_player_events =
+            !step.core_events.is_empty() || !step.player_events.is_empty();
         for ev in step.core_events {
             match ev {
                 CoreEvent::ImageDecoded { bitmap } => {
@@ -346,7 +373,16 @@ fn main() -> ExitCode {
             runtime.submit_actions(follow_up, &mut player);
         }
 
-        let wants_text_input = ui.is_text_input_active() || step.text_input_request.is_some();
+        if step.text_input_request.is_some() {
+            native_osk_requested = true;
+        } else if !ui.is_text_input_active() {
+            native_osk_requested = false;
+        }
+        let wants_text_input = if window.is_webos_sdl() {
+            native_osk_requested
+        } else {
+            ui.is_text_input_active() || native_osk_requested
+        };
         if wants_text_input != text_input_active {
             window.set_text_input_active(wants_text_input);
             text_input_active = wants_text_input;
@@ -356,15 +392,33 @@ fn main() -> ExitCode {
             break;
         }
 
-        let video_active = player.has_active_media();
-        if video_active {
-            window.clear_transparent_punch_through();
+        let video_active = player.has_active_media() && ui.active_screen() == ScreenId::Player;
+        clock_redraw_accum_sec += dt_sec;
+        if had_input
+            || had_core_or_player_events
+            || ui.has_visual_activity()
+            || video_active
+            || clock_redraw_accum_sec >= 15.0
+        {
+            if had_input || had_core_or_player_events || ui.has_visual_activity() || video_active {
+                active_render_sec = 0.12;
+            } else if active_render_sec <= 0.0 {
+                active_render_sec = 0.05;
+            }
+            clock_redraw_accum_sec = 0.0;
         } else {
-            window.clear_solid_canvas();
+            active_render_sec = (active_render_sec - dt_sec).max(0.0);
         }
 
+        if active_render_sec <= 0.0 {
+            std::thread::sleep(Duration::from_millis(4));
+            continue;
+        }
+
+        let t_render = Instant::now();
         let (draw_w, draw_h) = window.drawable_size();
-        ui.render_with_config(FrameConfig {
+        let dt_render = ui.take_pending_frame_dt();
+        let frame_cfg = FrameConfig {
             logical_width: LOGICAL_CANVAS_WIDTH as f32,
             logical_height: LOGICAL_CANVAS_HEIGHT as f32,
             physical_width: draw_w.max(1),
@@ -373,13 +427,46 @@ fn main() -> ExitCode {
             video_active,
             video_rect: None,
             preserve_fbo_video: false,
-        });
+        };
+        let upload_budget = if ui.is_scrolling() {
+            0
+        } else {
+            ui.textures().max_uploads_per_frame()
+        };
+        let _ = ui
+            .renderer_mut()
+            .begin_frame_with_budget(frame_cfg, dt_render, upload_budget);
+        let begin_us = t_render.elapsed().as_micros();
+        let t_cpu = Instant::now();
+        let stats = ui.paint_and_finish_frame();
+        let cpu_us = t_cpu.elapsed().as_micros();
+        let t_swap = Instant::now();
         window.swap_buffers();
+        let swap_us = t_swap.elapsed().as_micros();
         player.report_gl_swap();
+        if std::env::var_os("BEROE_PERF_LOG").is_some() {
+            eprintln!(
+                "[perf] dt={:.2}ms ({:.1}fps) begin={:.2}ms cpu={:.2}ms swap={:.2}ms size={}x{} draws={} sdf={} tex={} vram={}KB",
+                dt_sec * 1000.0,
+                if dt_sec > 0.0001 { 1.0 / dt_sec } else { 0.0 },
+                begin_us as f64 / 1000.0,
+                cpu_us as f64 / 1000.0,
+                swap_us as f64 / 1000.0,
+                draw_w,
+                draw_h,
+                stats.draw_calls,
+                stats.sdf_quads,
+                stats.textured_quads,
+                ui.renderer().textures.used_vram_bytes() / 1024,
+            );
+        }
 
-        let elapsed = now.elapsed();
-        if elapsed < Duration::from_millis(4) {
-            std::thread::sleep(Duration::from_millis(4) - elapsed);
+        if swap_us < 1_000 {
+            let target = Duration::from_micros(16_667);
+            let elapsed = now.elapsed();
+            if elapsed < target {
+                std::thread::sleep(target - elapsed);
+            }
         }
     }
 

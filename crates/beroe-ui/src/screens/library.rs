@@ -9,9 +9,10 @@ use beroe_models::{
 
 use super::header::{HeaderEvent, HeaderTabId, TopHeaderBar, HEADER_HEIGHT, HEADER_SIDE_PADDING};
 use super::keyboard::{
-    ease_out_cubic, exp_smooth, paint_checkmark_glyph, paint_media_card, paint_tv_button,
-    step_focus_progress, FontWeight, MediaCardSpec, QuadStyle, RequestedImageTracker, ScreenCanvas,
-    TextAlign, TextStyle, TvColors, UiColor, UiRect, LOGICAL_HEIGHT, LOGICAL_WIDTH,
+    ease_out_cubic, exp_smooth, paint_checkmark_glyph, paint_media_card_layer,
+    paint_media_card_pass, step_focus_progress, CardPass, FontWeight, MediaCardLayer,
+    MediaCardSpec, QuadStyle, RequestedImageTracker, ScreenCanvas, TextAlign, TextStyle, TvColors,
+    UiColor, UiRect, LOGICAL_HEIGHT, LOGICAL_WIDTH,
 };
 
 const SPARSE_CHUNK_SIZE: usize = 64;
@@ -188,6 +189,10 @@ pub fn format_count(n: u32) -> String {
     out
 }
 
+fn non_empty_tag(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
 #[derive(Clone, Debug)]
 pub struct LibraryScreen {
     view: LibraryView,
@@ -219,6 +224,13 @@ impl LibraryScreen {
             CollectionType::MusicVideos => vec![MediaItemKind::MusicVideo],
             CollectionType::Photos => vec![MediaItemKind::Photo],
             CollectionType::Trailers => vec![MediaItemKind::Trailer],
+            CollectionType::HomeVideos => vec![MediaItemKind::Video, MediaItemKind::Photo],
+            CollectionType::LiveTv => vec![MediaItemKind::TvChannel],
+            CollectionType::Mixed => vec![
+                MediaItemKind::Movie,
+                MediaItemKind::Series,
+                MediaItemKind::Video,
+            ],
             _ => Vec::new(),
         };
         let query = LibraryQuery {
@@ -397,6 +409,54 @@ impl LibraryScreen {
         end_idx.saturating_sub(start_idx)
     }
 
+    fn prefetch_row_range(&self) -> Range<usize> {
+        let total = self.total_rows();
+        let cols = self.columns();
+        if total == 0 || cols == 0 {
+            return 0..0;
+        }
+        let (_, _, _, row_stride_y) = self.grid_metrics();
+        let grid_top = Self::grid_origin_y();
+        let min_sy = self.scroll_y.min(self.target_scroll_y);
+        let max_sy = self.scroll_y.max(self.target_scroll_y);
+        let local_top = (min_sy - grid_top - row_stride_y * 2.0).max(0.0);
+        let local_bottom = (max_sy + LOGICAL_HEIGHT - grid_top + row_stride_y * 4.5).max(0.0);
+
+        let focused_row = (self.focused_index as usize) / cols;
+        let first = ((local_top / row_stride_y).floor() as usize)
+            .min(focused_row.saturating_sub(1))
+            .min(total);
+        let last_excl = (((local_bottom / row_stride_y).ceil() as usize) + 1)
+            .max((focused_row + 5).min(total))
+            .min(total);
+        first..last_excl.max(first)
+    }
+
+    #[inline]
+    pub fn is_scrolling(&self) -> bool {
+        (self.scroll_y - self.target_scroll_y).abs() > 0.25
+    }
+
+    #[inline]
+    pub fn is_animating(&self) -> bool {
+        let grid_tgt = if self.zone == LibraryFocusZone::Grid && self.modal.is_none() {
+            1.0
+        } else {
+            0.0
+        };
+        self.is_scrolling()
+            || (self.focused_card_anim - grid_tgt).abs() > 0.005
+            || (self.control_focus_anim - 1.0).abs() > 0.005
+            || self
+                .header
+                .is_animating(self.zone == LibraryFocusZone::Header && self.modal.is_none())
+    }
+
+    #[inline]
+    pub fn has_visual_activity(&self) -> bool {
+        self.is_animating()
+    }
+
     fn total_document_height(&self) -> f32 {
         let (_, _, _, row_stride_y) = self.grid_metrics();
         Self::grid_origin_y() + (self.total_rows() as f32) * row_stride_y + 72.0
@@ -468,11 +528,21 @@ impl LibraryScreen {
                 if self.view.id == *parent_id
                     || self.query.parent_id.as_deref() == Some(parent_id.as_str())
                 {
-                    self.is_loading = false;
                     let page_size = self.query.limit.max(1);
+                    let aligned_start = (page.start_index / page_size) * page_size;
+                    if page.start_index > 0
+                        && self.is_loading
+                        && self.store.len() == 0
+                        && self.in_flight_pages.contains(&0)
+                        && !self.in_flight_pages.contains(&page.start_index)
+                        && !self.in_flight_pages.contains(&aligned_start)
+                    {
+                        return Vec::new();
+                    }
+
+                    self.is_loading = false;
                     self.in_flight_pages.remove(&page.start_index);
-                    self.in_flight_pages
-                        .remove(&((page.start_index / page_size) * page_size));
+                    self.in_flight_pages.remove(&aligned_start);
                     self.store.insert_page(page);
 
                     if self.store.len() == 0 {
@@ -503,6 +573,9 @@ impl LibraryScreen {
             CoreEvent::Error { .. } => {
                 self.is_loading = false;
                 self.in_flight_pages.clear();
+                if self.store.len() == 0 && self.zone == LibraryFocusZone::Grid {
+                    self.zone = LibraryFocusZone::Toolbar(ToolbarButton::SortBy);
+                }
             }
             _ => {}
         }
@@ -530,45 +603,76 @@ impl LibraryScreen {
         match aspect {
             CardAspect::Thumb16x9 => {
                 let (id, img_type, tag) = item.best_landscape_source()?;
-                if tag.is_empty() {
-                    return None;
-                }
                 let key = format!("item:{id}:{}:{tag}:w480", img_type.as_path_segment());
                 Some((key, id.to_string(), img_type, tag.to_string(), 480))
             }
-            CardAspect::Poster2x3 | CardAspect::Square1x1 => {
-                let tag = item
-                    .primary_image_tag
-                    .as_deref()
-                    .filter(|t| !t.is_empty())?;
-                let key = format!("item:{}:Primary:{tag}:w360", item.id);
-                Some((
-                    key,
-                    item.id.clone(),
-                    ImageType::Primary,
-                    tag.to_string(),
-                    360,
-                ))
+            CardAspect::Poster2x3 => {
+                let (id, img_type, tag) = item.best_poster_source()?;
+                let key = format!("item:{id}:{}:{tag}:w360", img_type.as_path_segment());
+                Some((key, id.to_string(), img_type, tag.to_string(), 360))
+            }
+            CardAspect::Square1x1 => {
+                let (id, img_type, tag) = item
+                    .best_poster_source()
+                    .or_else(|| item.best_landscape_source())?;
+                let key = format!("item:{id}:{}:{tag}:w360", img_type.as_path_segment());
+                Some((key, id.to_string(), img_type, tag.to_string(), 360))
             }
         }
     }
 
     fn collect_visible_work(&mut self) -> Vec<AppAction> {
         let mut actions = self.header.take_pending_image_requests();
-        let rows = self.visible_row_range();
-        if rows.is_empty() {
+        let cols = self.columns();
+        let total = self.store.len();
+        if cols == 0 || total == 0 {
             return actions;
         }
 
-        let cols = self.columns();
-        let start_idx = (rows.start * cols) as u32;
-        let end_idx = ((rows.end * cols) as u32).min(self.store.len());
-        let page_size = self.query.limit.max(1);
+        let vis_rows = self.visible_row_range();
+        let vis_start = (vis_rows.start * cols) as u32;
+        let vis_end = ((vis_rows.end * cols) as u32).min(total);
+        let max_new_imgs = if self.is_scrolling() { 8usize } else { 24usize };
         let mut new_img_count = 0usize;
 
-        for idx in start_idx..end_idx {
+        for idx in vis_start..vis_end {
+            if new_img_count >= max_new_imgs {
+                break;
+            }
             if let Some(item) = self.store.get(idx) {
-                if new_img_count < 8 {
+                if let Some((cache_key, item_id, image_type, tag, max_width)) =
+                    Self::item_artwork(item, self.aspect)
+                {
+                    if self.requested_images.mark_if_new(&cache_key) {
+                        actions.push(AppAction::RequestImage {
+                            cache_key,
+                            item_id,
+                            image_type,
+                            tag: Some(tag),
+                            max_width,
+                            max_height: None,
+                        });
+                        new_img_count += 1;
+                    }
+                }
+            }
+        }
+
+        let prefetch_rows = self.prefetch_row_range();
+        let pre_start = (prefetch_rows.start * cols) as u32;
+        let pre_end = ((prefetch_rows.end * cols) as u32).min(total);
+        let page_size = self.query.limit.max(1);
+
+        for idx in pre_start..pre_end {
+            if self.store.get(idx).is_none() {
+                let page_start = (idx / page_size) * page_size;
+                if self.in_flight_pages.insert(page_start) {
+                    let mut q = self.query.clone();
+                    q.start_index = page_start;
+                    actions.push(AppAction::QueryLibraryItems { query: q });
+                }
+            } else if new_img_count < max_new_imgs && (idx < vis_start || idx >= vis_end) {
+                if let Some(item) = self.store.get(idx) {
                     if let Some((cache_key, item_id, image_type, tag, max_width)) =
                         Self::item_artwork(item, self.aspect)
                     {
@@ -585,13 +689,6 @@ impl LibraryScreen {
                         }
                     }
                 }
-            } else {
-                let page_start = (idx / page_size) * page_size;
-                if self.in_flight_pages.insert(page_start) {
-                    let mut q = self.query.clone();
-                    q.start_index = page_start;
-                    actions.push(AppAction::QueryLibraryItems { query: q });
-                }
             }
         }
         actions
@@ -601,10 +698,8 @@ impl LibraryScreen {
         if dt_sec <= 0.0 {
             return Vec::new();
         }
-        self.header.tick(
-            dt_sec,
-            self.zone == LibraryFocusZone::Header && self.modal.is_none(),
-        );
+        let header_focused = self.zone == LibraryFocusZone::Header && self.modal.is_none();
+        self.header.tick(dt_sec, header_focused);
         self.scroll_y = exp_smooth(self.scroll_y, self.target_scroll_y, 16.5, dt_sec);
         self.focused_card_anim = step_focus_progress(
             self.focused_card_anim,
@@ -685,7 +780,8 @@ impl LibraryScreen {
                 (true, focused_row, SORT_OPTIONS.len())
             }
             ActiveLibraryModal::FilterPicker { focused_row } => {
-                (false, focused_row, FILTER_OPTIONS.len() + 2)
+                let extra = usize::from(self.query.name_starts_with.is_some());
+                (false, focused_row, FILTER_OPTIONS.len() + extra + 2)
             }
         };
         let rebuild = |row: usize| {
@@ -747,13 +843,30 @@ impl LibraryScreen {
         if is_sort {
             let selected = SORT_OPTIONS[row].0;
             self.modal = None;
+            if selected == SortField::Random {
+                self.query.sort_by = SortField::Random;
+                return self.reload_query_from_top();
+            }
             return if self.query.sort_by != selected {
                 self.query.sort_by = selected;
+                self.query.sort_order = match selected {
+                    SortField::DateCreated
+                    | SortField::PremiereDate
+                    | SortField::CommunityRating
+                    | SortField::CriticRating
+                    | SortField::PlayCount => SortOrder::Descending,
+                    SortField::SortName | SortField::Runtime | SortField::Random => {
+                        SortOrder::Ascending
+                    }
+                };
                 self.reload_query_from_top()
             } else {
                 Vec::new()
             };
         }
+
+        let has_alpha = self.query.name_starts_with.is_some();
+        let clear_row = FILTER_OPTIONS.len() + usize::from(has_alpha);
 
         if row < FILTER_OPTIONS.len() {
             let f = FILTER_OPTIONS[row].0;
@@ -769,7 +882,13 @@ impl LibraryScreen {
             }
             self.modal = Some(ActiveLibraryModal::FilterPicker { focused_row: row });
             self.reload_query_from_top()
-        } else if row == FILTER_OPTIONS.len() {
+        } else if has_alpha && row == FILTER_OPTIONS.len() {
+            self.query.name_starts_with = None;
+            self.modal = Some(ActiveLibraryModal::FilterPicker {
+                focused_row: FILTER_OPTIONS.len(),
+            });
+            self.reload_query_from_top()
+        } else if row == clear_row {
             let changed = !self.query.filters.is_empty() || self.query.name_starts_with.is_some();
             self.query.filters.clear();
             self.query.name_starts_with = None;
@@ -791,13 +910,30 @@ impl LibraryScreen {
                 .store
                 .get(0)
                 .map(|first| {
-                    vec![AppAction::StartPlayback {
-                        item_id: first.id.clone(),
-                        media_source_id: None,
-                        start_position_ms: Some(0),
-                        audio_stream_index: None,
-                        subtitle_stream_index: None,
-                    }]
+                    if matches!(
+                        first.kind,
+                        MediaItemKind::Movie
+                            | MediaItemKind::Episode
+                            | MediaItemKind::Video
+                            | MediaItemKind::MusicVideo
+                            | MediaItemKind::Trailer
+                            | MediaItemKind::Audio
+                            | MediaItemKind::TvChannel
+                            | MediaItemKind::Program
+                            | MediaItemKind::Recording
+                    ) {
+                        vec![AppAction::StartPlayback {
+                            item_id: first.id.clone(),
+                            media_source_id: None,
+                            start_position_ms: Some(0),
+                            audio_stream_index: None,
+                            subtitle_stream_index: None,
+                        }]
+                    } else {
+                        vec![AppAction::OpenItemDetail {
+                            item_id: first.id.clone(),
+                        }]
+                    }
                 })
                 .unwrap_or_default(),
             ToolbarButton::Shuffle => {
@@ -834,6 +970,10 @@ impl LibraryScreen {
             self.query.name_starts_with = None;
         } else {
             self.query.name_starts_with = Some(sym.to_string());
+            if self.query.sort_by == SortField::Random {
+                self.query.sort_by = SortField::SortName;
+                self.query.sort_order = SortOrder::Ascending;
+            }
         }
         self.reload_query_from_top()
     }
@@ -955,6 +1095,15 @@ impl LibraryScreen {
                     let max_sy = (self.total_document_height() - LOGICAL_HEIGHT).max(0.0);
                     self.target_scroll_y =
                         (self.target_scroll_y - delta_y * 160.0).clamp(0.0, max_sy);
+                    if self.target_scroll_y > HEADER_HEIGHT + 60.0
+                        && self.store.len() > 0
+                        && matches!(
+                            self.zone,
+                            LibraryFocusZone::Header | LibraryFocusZone::Toolbar(_)
+                        )
+                    {
+                        self.zone = LibraryFocusZone::Grid;
+                    }
                     self.clamp_focused_index_to_target_viewport();
                     return LibraryInputResult {
                         actions: self.collect_visible_work(),
@@ -980,7 +1129,12 @@ impl LibraryScreen {
 
         match key {
             KeyCode::Back => {
-                res.signal = Some(LibraryNavSignal::NavigateBack);
+                if self.query.name_starts_with.is_some() {
+                    self.query.name_starts_with = None;
+                    res.actions = self.reload_query_from_top();
+                } else {
+                    res.signal = Some(LibraryNavSignal::NavigateBack);
+                }
                 return res;
             }
             KeyCode::Search => {
@@ -1033,6 +1187,7 @@ impl LibraryScreen {
                 KeyCode::Up => {
                     if idx > 0 {
                         self.zone = LibraryFocusZone::AlphaRail(idx - 1);
+                        self.control_focus_anim = 0.35;
                     } else {
                         self.zone = LibraryFocusZone::Header;
                         self.target_scroll_y = 0.0;
@@ -1040,6 +1195,7 @@ impl LibraryScreen {
                 }
                 KeyCode::Down if idx + 1 < ALPHA_RAIL_SYMBOLS.len() => {
                     self.zone = LibraryFocusZone::AlphaRail(idx + 1);
+                    self.control_focus_anim = 0.35;
                 }
                 KeyCode::Left => {
                     if self.store.len() > 0 {
@@ -1159,82 +1315,356 @@ impl LibraryScreen {
         res
     }
 
+    fn grid_primary_label(item: &MediaItem) -> &str {
+        if matches!(item.kind, MediaItemKind::Episode | MediaItemKind::Season) {
+            if let Some(series) = non_empty_tag(item.series_name.as_deref()) {
+                return series;
+            }
+        }
+        &item.name
+    }
+
+    fn grid_secondary_label(item: &MediaItem) -> Option<String> {
+        if item.kind == MediaItemKind::Episode {
+            let ep_code = item.episode_code();
+            let ep_title = item.name.trim();
+            let has_series = non_empty_tag(item.series_name.as_deref()).is_some();
+            return match (ep_code, ep_title) {
+                (Some(code), name) if !name.is_empty() => Some(format!("{code} - {name}")),
+                (Some(code), _) => Some(code),
+                (None, name) if has_series && !name.is_empty() => Some(name.to_string()),
+                _ => item.production_year.map(|y| y.to_string()),
+            };
+        }
+        if item.kind == MediaItemKind::Series {
+            if let Some(y) = item.production_year {
+                return if item.status.as_deref() == Some("Continuing") {
+                    Some(format!("{y} - Present"))
+                } else {
+                    Some(y.to_string())
+                };
+            }
+        }
+        item.production_year
+            .map(|y| y.to_string())
+            .or_else(|| item.episode_code())
+    }
+
     pub fn render(&self, canvas: &mut dyn ScreenCanvas) {
         let full = UiRect::new(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT);
         canvas.draw_quad(full, QuadStyle::solid(TvColors::BG_CANVAS, 0.0));
 
+        let scrolling = self.is_scrolling();
+        let vis_rows = self.visible_row_range();
+        let total = self.store.len();
+        let range_str = if total == 0 {
+            if self.is_loading {
+                "Loading items...".to_string()
+            } else {
+                "0 items".to_string()
+            }
+        } else {
+            let cols = self.columns() as u32;
+            let first_one_based = ((vis_rows.start as u32) * cols + 1).min(total);
+            let last_one_based = ((vis_rows.end as u32) * cols)
+                .min(total)
+                .max(first_one_based);
+            format!(
+                "{}-{} of {}",
+                format_count(first_one_based),
+                format_count(last_one_based),
+                format_count(total)
+            )
+        };
+
         let toolbar_y = HEADER_HEIGHT + 14.0 - self.scroll_y;
         if toolbar_y > -60.0 {
-            let total = self.store.len();
-            let range_str = if total == 0 {
-                if self.is_loading {
-                    "Loading items...".to_string()
-                } else {
-                    "0 items".to_string()
-                }
-            } else {
-                let vis_rows = self.visible_row_range();
-                let cols = self.columns() as u32;
-                let first_one_based = ((vis_rows.start as u32) * cols + 1).min(total);
-                let last_one_based = ((vis_rows.end as u32) * cols)
-                    .min(total)
-                    .max(first_one_based);
-                format!(
-                    "{}-{} of {}",
-                    format_count(first_one_based),
-                    format_count(last_one_based),
-                    format_count(total)
-                )
-            };
-            canvas.draw_text(
-                (HEADER_SIDE_PADDING, toolbar_y + 11.0),
-                &range_str,
-                TextStyle::new(18.5, TvColors::TEXT_SECONDARY, FontWeight::Medium),
-            );
-
-            for (btn, label, rect) in self.toolbar_rects() {
-                let focused = self.modal.is_none() && self.zone == LibraryFocusZone::Toolbar(btn);
+            let toolbar = self.toolbar_rects();
+            for (btn, _, rect) in &toolbar {
+                let focused = self.modal.is_none() && self.zone == LibraryFocusZone::Toolbar(*btn);
                 let f_prog = if focused {
                     self.control_focus_anim
                 } else {
                     0.0
                 };
-                let has_active_badge = btn == ToolbarButton::Filter
+                let eased = ease_out_cubic(f_prog);
+                let draw_rect = rect.scaled_from_center(1.0 + 0.03 * eased);
+                let has_active_badge = *btn == ToolbarButton::Filter
                     && (!self.query.filters.is_empty() || self.query.name_starts_with.is_some());
-                paint_tv_button(canvas, rect, &label, f_prog, has_active_badge, 23.0);
+                let base_bg = if has_active_badge {
+                    TvColors::BG_RAISED_BUTTON.lerp(TvColors::ACCENT_DARK, 0.35)
+                } else {
+                    TvColors::BG_RAISED_BUTTON
+                };
+                let fill = base_bg.lerp(TvColors::ACCENT, eased);
+                let mut style = QuadStyle::solid(fill, 23.0);
+                if !scrolling && eased > 0.01 {
+                    style = style.with_shadow(6.0 * eased, TvColors::ACCENT.with_alpha(0.25));
+                }
+                canvas.draw_quad(draw_rect, style);
+            }
+
+            canvas.draw_text(
+                (HEADER_SIDE_PADDING, toolbar_y + 11.0),
+                &range_str,
+                TextStyle::new(18.5, TvColors::TEXT_SECONDARY, FontWeight::Medium),
+            );
+            for (btn, label, rect) in &toolbar {
+                let focused = self.modal.is_none() && self.zone == LibraryFocusZone::Toolbar(*btn);
+                let eased = ease_out_cubic(if focused {
+                    self.control_focus_anim
+                } else {
+                    0.0
+                });
+                let draw_rect = rect.scaled_from_center(1.0 + 0.03 * eased);
+                let fg = TvColors::TEXT_PRIMARY.lerp(TvColors::ACCENT_CONTRAST, eased);
+                let (cx, cy) = draw_rect.center();
+                canvas.draw_text(
+                    (cx, cy - 11.5),
+                    label,
+                    TextStyle::new(
+                        18.0,
+                        fg,
+                        if eased > 0.4 {
+                            FontWeight::Bold
+                        } else {
+                            FontWeight::Medium
+                        },
+                    )
+                    .with_align(TextAlign::Center)
+                    .with_max_width((draw_rect.w - 24.0).max(24.0)),
+                );
             }
         }
 
-        let vis_rows = self.visible_row_range();
-        if vis_rows.is_empty() && !self.is_loading {
-            canvas.draw_text(
-                (LOGICAL_WIDTH * 0.5, LOGICAL_HEIGHT * 0.5 - 16.0),
-                "No items match the active filter.",
-                TextStyle::new(22.0, TvColors::TEXT_SECONDARY, FontWeight::Regular)
-                    .with_align(TextAlign::Center),
-            );
+        if vis_rows.is_empty() {
+            if self.is_loading {
+                let skeleton_count = (self.columns() * 2) as u32;
+                for idx in 0..skeleton_count {
+                    let img_rect = self.card_image_rect(idx);
+                    if img_rect.y > LOGICAL_HEIGHT {
+                        break;
+                    }
+                    canvas.draw_quad(img_rect, QuadStyle::solid(TvColors::BG_CARD, 4.0));
+                    canvas.draw_quad(
+                        UiRect::new(
+                            img_rect.x,
+                            img_rect.bottom() + 10.0,
+                            img_rect.w * 0.72,
+                            14.0,
+                        ),
+                        QuadStyle::solid(TvColors::BG_PAPER, 4.0),
+                    );
+                }
+                self.render_alpha_rail_backgrounds(canvas, scrolling);
+                self.render_alpha_rail_labels(canvas);
+            } else {
+                self.render_alpha_rail_backgrounds(canvas, scrolling);
+                let has_active_filter = !self.query.filters.is_empty()
+                    || self.query.name_starts_with.is_some()
+                    || !self.query.genres.is_empty()
+                    || !self.query.years.is_empty();
+                let empty_msg = if has_active_filter {
+                    "No items match the active filter."
+                } else {
+                    "This library is empty."
+                };
+                canvas.draw_text(
+                    (LOGICAL_WIDTH * 0.5, LOGICAL_HEIGHT * 0.5 - 16.0),
+                    empty_msg,
+                    TextStyle::new(22.0, TvColors::TEXT_SECONDARY, FontWeight::Regular)
+                        .with_align(TextAlign::Center),
+                );
+                self.render_alpha_rail_labels(canvas);
+            }
         } else {
             let cols = self.columns();
             let start_idx = (vis_rows.start * cols) as u32;
-            let end_idx = ((vis_rows.end * cols) as u32).min(self.store.len());
+            let end_idx = ((vis_rows.end * cols) as u32).min(total);
 
-            let mut deferred_focused: Option<u32> = None;
+            let mut ordered_slots: Vec<(u32, f32)> =
+                Vec::with_capacity((end_idx.saturating_sub(start_idx)) as usize);
+            let mut deferred_focused: Option<(u32, f32)> = None;
             for idx in start_idx..end_idx {
                 if self.modal.is_none()
                     && self.zone == LibraryFocusZone::Grid
                     && idx == self.focused_index
                 {
-                    deferred_focused = Some(idx);
+                    deferred_focused = Some((idx, self.focused_card_anim));
+                } else {
+                    ordered_slots.push((idx, 0.0));
+                }
+            }
+            if let Some(focused_slot) = deferred_focused {
+                ordered_slots.push(focused_slot);
+            }
+
+            let artworks: Vec<Option<String>> = ordered_slots
+                .iter()
+                .map(|&(idx, _)| {
+                    self.store
+                        .get(idx)
+                        .and_then(|item| Self::item_artwork(item, self.aspect))
+                        .map(|(k, _, _, _, _)| k)
+                })
+                .collect();
+            let secondaries: Vec<Option<String>> = ordered_slots
+                .iter()
+                .map(|&(idx, _)| self.store.get(idx).and_then(Self::grid_secondary_label))
+                .collect();
+
+            // Pass 1A: SDF card backing surfaces and unloaded skeleton placeholders.
+            for (slot_pos, &(idx, f_prog)) in ordered_slots.iter().enumerate() {
+                let img_rect = self.card_image_rect(idx);
+                if let Some(item) = self.store.get(idx) {
+                    let spec = MediaCardSpec {
+                        image_rect: img_rect,
+                        aspect: self.aspect,
+                        image_cache_key: artworks[slot_pos].as_deref(),
+                        fallback_seed: &item.id,
+                        primary_text: Self::grid_primary_label(item),
+                        secondary_text: secondaries[slot_pos].as_deref(),
+                        progress_ratio: item.progress_ratio(),
+                        played: item.user_data.played,
+                        unplayed_count: matches!(
+                            item.kind,
+                            MediaItemKind::Series | MediaItemKind::Season
+                        )
+                        .then_some(item.user_data.unplayed_item_count)
+                        .flatten(),
+                        focus_progress: f_prog,
+                        overlay_center_label: false,
+                    };
+                    paint_media_card_pass(canvas, &spec, CardPass::FallbackSurface);
+                } else {
+                    let draw_rect =
+                        img_rect.scaled_from_center(1.0 + 0.05 * ease_out_cubic(f_prog));
+                    canvas.draw_quad(draw_rect, QuadStyle::solid(TvColors::BG_CARD, 4.0));
+                    canvas.draw_quad(
+                        UiRect::new(
+                            img_rect.x,
+                            draw_rect.bottom() + 10.0,
+                            img_rect.w * 0.72,
+                            14.0,
+                        ),
+                        QuadStyle::solid(TvColors::BG_PAPER, 4.0),
+                    );
+                }
+            }
+
+            // Pass 1B: Resident poster textures without shader ping-pong.
+            for (slot_pos, &(idx, f_prog)) in ordered_slots.iter().enumerate() {
+                let Some(item) = self.store.get(idx) else {
+                    continue;
+                };
+                if artworks[slot_pos].is_none() {
                     continue;
                 }
-                self.render_grid_slot(canvas, idx, 0.0);
+                let spec = MediaCardSpec {
+                    image_rect: self.card_image_rect(idx),
+                    aspect: self.aspect,
+                    image_cache_key: artworks[slot_pos].as_deref(),
+                    fallback_seed: &item.id,
+                    primary_text: Self::grid_primary_label(item),
+                    secondary_text: secondaries[slot_pos].as_deref(),
+                    progress_ratio: 0.0,
+                    played: false,
+                    unplayed_count: None,
+                    focus_progress: f_prog,
+                    overlay_center_label: false,
+                };
+                paint_media_card_pass(canvas, &spec, CardPass::Poster);
             }
-            if let Some(f_idx) = deferred_focused {
-                self.render_grid_slot(canvas, f_idx, self.focused_card_anim);
+
+            // Pass 2: All SDF overlays, focus rings, sticky counter pill, and AlphaRail pills.
+            for (slot_pos, &(idx, f_prog)) in ordered_slots.iter().enumerate() {
+                let img_rect = self.card_image_rect(idx);
+                if let Some(item) = self.store.get(idx) {
+                    let spec = MediaCardSpec {
+                        image_rect: img_rect,
+                        aspect: self.aspect,
+                        image_cache_key: artworks[slot_pos].as_deref(),
+                        fallback_seed: &item.id,
+                        primary_text: Self::grid_primary_label(item),
+                        secondary_text: secondaries[slot_pos].as_deref(),
+                        progress_ratio: item.progress_ratio(),
+                        played: item.user_data.played,
+                        unplayed_count: matches!(
+                            item.kind,
+                            MediaItemKind::Series | MediaItemKind::Season
+                        )
+                        .then_some(item.user_data.unplayed_item_count)
+                        .flatten(),
+                        focus_progress: f_prog,
+                        overlay_center_label: false,
+                    };
+                    paint_media_card_layer(canvas, &spec, MediaCardLayer::ChromeAndBadges);
+                } else if f_prog > 0.01 {
+                    let draw_rect =
+                        img_rect.scaled_from_center(1.0 + 0.05 * ease_out_cubic(f_prog));
+                    canvas.draw_quad(
+                        draw_rect.expand(5.0, 5.0),
+                        QuadStyle::solid(UiColor::TRANSPARENT, 12.0)
+                            .with_border(3.5, TvColors::ACCENT.with_alpha(f_prog)),
+                    );
+                }
             }
+            let floating_counter = if toolbar_y <= -60.0 && total > 0 {
+                let text_w = canvas.measure_text(&range_str, 16.5, FontWeight::Medium);
+                let pill = UiRect::new(
+                    LOGICAL_WIDTH - 64.0 - text_w - 28.0,
+                    20.0,
+                    text_w + 28.0,
+                    34.0,
+                );
+                canvas.draw_quad(
+                    pill,
+                    QuadStyle::solid(TvColors::BG_SURFACE.with_alpha(0.88), 17.0)
+                        .with_border(1.0, TvColors::DIVIDER),
+                );
+                Some(pill)
+            } else {
+                None
+            };
+            self.render_alpha_rail_backgrounds(canvas, scrolling);
+
+            // Pass 3: Single glyph-atlas batch for all card labels, badges, and AlphaRail A-Z.
+            for (slot_pos, &(idx, f_prog)) in ordered_slots.iter().enumerate() {
+                let Some(item) = self.store.get(idx) else {
+                    continue;
+                };
+                let spec = MediaCardSpec {
+                    image_rect: self.card_image_rect(idx),
+                    aspect: self.aspect,
+                    image_cache_key: artworks[slot_pos].as_deref(),
+                    fallback_seed: &item.id,
+                    primary_text: Self::grid_primary_label(item),
+                    secondary_text: secondaries[slot_pos].as_deref(),
+                    progress_ratio: item.progress_ratio(),
+                    played: item.user_data.played,
+                    unplayed_count: matches!(
+                        item.kind,
+                        MediaItemKind::Series | MediaItemKind::Season
+                    )
+                    .then_some(item.user_data.unplayed_item_count)
+                    .flatten(),
+                    focus_progress: f_prog,
+                    overlay_center_label: false,
+                };
+                paint_media_card_layer(canvas, &spec, MediaCardLayer::Labels);
+            }
+            if let Some(pill) = floating_counter {
+                let (cx, cy) = pill.center();
+                canvas.draw_text(
+                    (cx, cy - 10.0),
+                    &range_str,
+                    TextStyle::new(16.5, TvColors::TEXT_SECONDARY, FontWeight::Medium)
+                        .with_align(TextAlign::Center),
+                );
+            }
+            self.render_alpha_rail_labels(canvas);
         }
 
-        self.render_alpha_rail(canvas);
         self.header.render(
             canvas,
             -self.scroll_y,
@@ -1245,57 +1675,7 @@ impl LibraryScreen {
         }
     }
 
-    fn render_grid_slot(&self, canvas: &mut dyn ScreenCanvas, idx: u32, focus_progress: f32) {
-        let img_rect = self.card_image_rect(idx);
-        if let Some(item) = self.store.get(idx) {
-            let art = Self::item_artwork(item, self.aspect).map(|(k, _, _, _, _)| k);
-            let secondary = item
-                .production_year
-                .map(|y| y.to_string())
-                .or_else(|| item.episode_code());
-            let unplayed = matches!(item.kind, MediaItemKind::Series | MediaItemKind::Season)
-                .then_some(item.user_data.unplayed_item_count)
-                .flatten();
-            paint_media_card(
-                canvas,
-                &MediaCardSpec {
-                    image_rect: img_rect,
-                    aspect: self.aspect,
-                    image_cache_key: art.as_deref(),
-                    fallback_seed: &item.id,
-                    primary_text: &item.name,
-                    secondary_text: secondary.as_deref(),
-                    progress_ratio: item.progress_ratio(),
-                    played: item.user_data.played,
-                    unplayed_count: unplayed,
-                    focus_progress,
-                    overlay_center_label: false,
-                },
-            );
-        } else {
-            let draw_rect =
-                img_rect.scaled_from_center(1.0 + 0.05 * ease_out_cubic(focus_progress));
-            if focus_progress > 0.01 {
-                canvas.draw_quad(
-                    draw_rect.expand(5.0, 5.0),
-                    QuadStyle::solid(UiColor::TRANSPARENT, 12.0)
-                        .with_border(3.5, TvColors::ACCENT.with_alpha(focus_progress)),
-                );
-            }
-            canvas.draw_quad(draw_rect, QuadStyle::solid(TvColors::BG_CARD, 4.0));
-            canvas.draw_quad(
-                UiRect::new(
-                    img_rect.x,
-                    draw_rect.bottom() + 10.0,
-                    img_rect.w * 0.72,
-                    14.0,
-                ),
-                QuadStyle::solid(TvColors::BG_PAPER, 4.0),
-            );
-        }
-    }
-
-    fn render_alpha_rail(&self, canvas: &mut dyn ScreenCanvas) {
+    fn render_alpha_rail_backgrounds(&self, canvas: &mut dyn ScreenCanvas, suppress_shadow: bool) {
         let rects = self.alpha_rail_rects();
         let active_sym = self.query.name_starts_with.as_deref();
 
@@ -1304,18 +1684,27 @@ impl LibraryScreen {
             let is_active = active_sym == Some(*sym);
 
             if is_focused {
-                canvas.draw_quad(
-                    rect.inset(1.0, 1.0),
-                    QuadStyle::solid(TvColors::ACCENT, 14.0)
-                        .with_shadow(6.0, TvColors::ACCENT.with_alpha(0.35)),
-                );
+                let mut style = QuadStyle::solid(TvColors::ACCENT, 14.0);
+                if !suppress_shadow {
+                    style = style.with_shadow(6.0, TvColors::ACCENT.with_alpha(0.35));
+                }
+                canvas.draw_quad(rect.inset(1.0, 1.0), style);
             } else if is_active {
                 canvas.draw_quad(
                     rect.inset(2.0, 2.0),
                     QuadStyle::solid(TvColors::ICON_HALO, 12.0),
                 );
             }
+        }
+    }
 
+    fn render_alpha_rail_labels(&self, canvas: &mut dyn ScreenCanvas) {
+        let rects = self.alpha_rail_rects();
+        let active_sym = self.query.name_starts_with.as_deref();
+
+        for (i, (sym, rect)) in ALPHA_RAIL_SYMBOLS.iter().zip(rects.iter()).enumerate() {
+            let is_focused = self.modal.is_none() && self.zone == LibraryFocusZone::AlphaRail(i);
+            let is_active = active_sym == Some(*sym);
             let color = if is_focused {
                 TvColors::ACCENT_CONTRAST
             } else if is_active {
@@ -1363,16 +1752,27 @@ impl LibraryScreen {
                 );
             }
             ActiveLibraryModal::FilterPicker { focused_row } => {
+                let alpha_label = self
+                    .query
+                    .name_starts_with
+                    .as_deref()
+                    .map(|sym| format!("Starts with '{sym}'"));
+                let extra = usize::from(alpha_label.is_some());
+                let clear_idx = FILTER_OPTIONS.len() + extra;
                 Self::render_picker_sheet(
                     canvas,
                     "Filters",
-                    FILTER_OPTIONS.len() + 2,
+                    FILTER_OPTIONS.len() + extra + 2,
                     focused_row,
                     |i| {
                         if i < FILTER_OPTIONS.len() {
                             let (flt, lbl) = FILTER_OPTIONS[i];
                             (lbl, self.query.filters.contains(&flt))
-                        } else if i == FILTER_OPTIONS.len() {
+                        } else if let Some(lbl) =
+                            alpha_label.as_ref().filter(|_| i == FILTER_OPTIONS.len())
+                        {
+                            (lbl.as_str(), true)
+                        } else if i == clear_idx {
                             ("Clear All Filters", false)
                         } else {
                             ("Done", false)
@@ -1408,15 +1808,11 @@ impl LibraryScreen {
                 .with_border(1.5, TvColors::DIVIDER)
                 .with_shadow(24.0, TvColors::CARD_SHADOW),
         );
-        canvas.draw_text(
-            (sheet.x + 32.0, sheet.y + 28.0),
-            title,
-            TextStyle::new(26.0, TvColors::TEXT_PRIMARY, FontWeight::Bold),
-        );
 
+        let rows_data: Vec<(&'a str, bool)> = (0..row_count).map(&row_spec).collect();
         for (i, rect) in row_rects.iter().enumerate() {
             let is_focused = i == focused_row;
-            let (label, checked) = row_spec(i);
+            let (_, checked) = rows_data[i];
             canvas.draw_quad(
                 *rect,
                 QuadStyle::solid(
@@ -1428,6 +1824,29 @@ impl LibraryScreen {
                     6.0,
                 ),
             );
+            if checked {
+                paint_checkmark_glyph(
+                    canvas,
+                    rect.right() - 28.0,
+                    rect.center().1,
+                    14.0,
+                    if is_focused {
+                        TvColors::ACCENT_CONTRAST
+                    } else {
+                        TvColors::ACCENT
+                    },
+                );
+            }
+        }
+
+        canvas.draw_text(
+            (sheet.x + 32.0, sheet.y + 28.0),
+            title,
+            TextStyle::new(26.0, TvColors::TEXT_PRIMARY, FontWeight::Bold),
+        );
+        for (i, rect) in row_rects.iter().enumerate() {
+            let is_focused = i == focused_row;
+            let (label, checked) = rows_data[i];
             let fg = if is_focused {
                 TvColors::ACCENT_CONTRAST
             } else {
@@ -1446,19 +1865,6 @@ impl LibraryScreen {
                     },
                 ),
             );
-            if checked {
-                paint_checkmark_glyph(
-                    canvas,
-                    rect.right() - 28.0,
-                    rect.center().1,
-                    14.0,
-                    if is_focused {
-                        TvColors::ACCENT_CONTRAST
-                    } else {
-                        TvColors::ACCENT
-                    },
-                );
-            }
         }
     }
 }
@@ -1575,5 +1981,78 @@ mod tests {
             button: PointerButton::Back,
         });
         assert_eq!(back.signal, Some(LibraryNavSignal::NavigateBack));
+    }
+
+    #[test]
+    fn library_batches_grid_into_three_layers_and_tracks_scroll_animation() {
+        use super::super::keyboard::DrawCommand;
+
+        let mut screen = LibraryScreen::new(LibraryView {
+            id: "lib-batch".to_string(),
+            name: "Shows".to_string(),
+            collection_type: CollectionType::TvShows,
+            ..Default::default()
+        });
+        let items: Vec<MediaItem> = (0..24)
+            .map(|i| MediaItem {
+                id: format!("ser-{i}"),
+                name: format!("Show {i}"),
+                kind: MediaItemKind::Series,
+                production_year: Some(2025),
+                primary_image_tag: Some(format!("pt-{i}")),
+                ..Default::default()
+            })
+            .collect();
+        screen.set_all_items(items);
+
+        let mut recorder = DrawCommandList::new();
+        for i in 0..24 {
+            recorder.mark_texture_resident(format!("item:ser-{i}:Primary:pt-{i}:w360"));
+        }
+        screen.render(&mut recorder);
+
+        let mut text_runs = 0usize;
+        let mut prev_text = false;
+        for cmd in recorder.commands() {
+            let is_text = matches!(cmd, DrawCommand::Text { .. });
+            if is_text && !prev_text {
+                text_runs += 1;
+            }
+            prev_text = is_text;
+        }
+        // Toolbar text run + (Grid + AlphaRail) text run + Header text run <= 3 total glyph runs.
+        assert!(text_runs <= 3, "expected <= 3 text runs, got {text_runs}");
+
+        let mut ep_item = MediaItem {
+            id: "ep-wide".to_string(),
+            name: "Pilot".to_string(),
+            kind: MediaItemKind::Episode,
+            series_id: Some("ser-parent".to_string()),
+            series_primary_image_tag: Some("ser-poster".to_string()),
+            primary_image_tag: Some("ep-still-16x9".to_string()),
+            primary_image_aspect_ratio: Some(1.78),
+            ..Default::default()
+        };
+        let art = LibraryScreen::item_artwork(&ep_item, CardAspect::Poster2x3).expect("poster");
+        assert_eq!(art.0, "item:ser-parent:Primary:ser-poster:w360");
+        ep_item.series_primary_image_tag = None;
+        let fallback =
+            LibraryScreen::item_artwork(&ep_item, CardAspect::Poster2x3).expect("fallback");
+        assert_eq!(fallback.0, "item:ep-wide:Primary:ep-still-16x9:w360");
+
+        let _ = screen.handle_input(&InputEvent::PointerWheel {
+            x: 960.0,
+            y: 540.0,
+            delta_x: 0.0,
+            delta_y: -4.0,
+        });
+        assert!(screen.is_scrolling());
+        assert!(screen.is_animating());
+        assert!(screen.has_visual_activity());
+        for _ in 0..30 {
+            let _ = screen.tick(0.05);
+        }
+        assert!(!screen.is_scrolling());
+        assert!(!screen.is_animating());
     }
 }

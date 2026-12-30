@@ -545,21 +545,21 @@ mod tests {
         );
         assert_eq!(defaults.max_bitrate_bps, DEFAULT_TV_MAX_BITRATE_BPS);
         assert!(defaults.prefer_fmp4_hls);
-        assert!(defaults.enable_backdrops);
+        assert!(!defaults.enable_backdrops);
 
         let updated = store
             .update_settings(|s| {
                 s.burn_subtitles = BurnSubtitlesMode::OnlyImageFormats;
                 s.max_bitrate_bps = 45_000_000;
                 s.prefer_fmp4_hls = false;
-                s.enable_backdrops = false;
+                s.enable_backdrops = true;
             })
             .unwrap();
 
         assert_eq!(updated.burn_subtitles, BurnSubtitlesMode::OnlyImageFormats);
         assert_eq!(updated.max_bitrate_bps, 45_000_000);
         assert!(!updated.prefer_fmp4_hls);
-        assert!(!updated.enable_backdrops);
+        assert!(updated.enable_backdrops);
 
         let reloaded = ConfigStore::new(&dir).load_settings().unwrap();
         assert_eq!(reloaded, updated);

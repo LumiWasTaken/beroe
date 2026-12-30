@@ -378,6 +378,46 @@ impl SettingsScreen {
         self.header.take_pending_image_requests()
     }
 
+    #[inline]
+    pub fn is_scrolling(&self) -> bool {
+        (self.scroll_y - self.target_scroll_y).abs() > 0.2
+    }
+
+    pub fn is_animating(&self) -> bool {
+        let fmp4_tgt = if self.settings.prefer_fmp4_hls {
+            1.0
+        } else {
+            0.0
+        };
+        let bg_tgt = if self.settings.enable_backdrops {
+            1.0
+        } else {
+            0.0
+        };
+        let modal_tgt = if self.modal.is_some() { 1.0 } else { 0.0 };
+        self.is_scrolling()
+            || (self.fmp4_toggle_anim - fmp4_tgt).abs() > 0.005
+            || (self.backdrops_toggle_anim - bg_tgt).abs() > 0.005
+            || (self.modal_anim - modal_tgt).abs() > 0.005
+            || self
+                .header
+                .is_animating(self.focus_in_header && self.modal.is_none())
+            || self.row_focus_progress.iter().enumerate().any(|(idx, &p)| {
+                let tgt =
+                    if !self.focus_in_header && self.modal.is_none() && idx == self.focused_index {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                (p - tgt).abs() > 0.005
+            })
+    }
+
+    #[inline]
+    pub fn has_visual_activity(&self) -> bool {
+        self.is_animating()
+    }
+
     pub fn tick(&mut self, dt_sec: f32) -> Vec<AppAction> {
         let dt = dt_sec.max(0.0);
         self.header
@@ -813,6 +853,31 @@ impl SettingsScreen {
         );
 
         let (layouts, _) = self.compute_layout();
+
+        // Pass 1: all visible SDF surfaces (account banner + row cards + pills/switches).
+        for item in &layouts {
+            if let Some(banner_y) = item.account_banner_y {
+                let draw_y = banner_y - self.scroll_y;
+                if draw_y + ACCOUNT_BANNER_HEIGHT > -40.0 && draw_y < LOGICAL_HEIGHT + 40.0 {
+                    self.render_account_banner_quads(
+                        canvas,
+                        UiRect::new(CONTENT_X, draw_y, CONTENT_WIDTH, ACCOUNT_BANNER_HEIGHT),
+                    );
+                }
+            }
+            let row_y = item.rect.y - self.scroll_y;
+            if row_y + item.rect.h >= -40.0 && row_y <= LOGICAL_HEIGHT + 40.0 {
+                let vis_rect = UiRect::new(item.rect.x, row_y, item.rect.w, item.rect.h);
+                let f_prog = self
+                    .row_focus_progress
+                    .get(item.index)
+                    .copied()
+                    .unwrap_or(0.0);
+                self.render_row_quads(canvas, item.row, vis_rect, f_prog);
+            }
+        }
+
+        // Pass 2: all visible text labels.
         for item in &layouts {
             if let Some(sec_y) = item.section_title_y {
                 let draw_y = sec_y - self.scroll_y;
@@ -827,7 +892,7 @@ impl SettingsScreen {
             if let Some(banner_y) = item.account_banner_y {
                 let draw_y = banner_y - self.scroll_y;
                 if draw_y + ACCOUNT_BANNER_HEIGHT > -40.0 && draw_y < LOGICAL_HEIGHT + 40.0 {
-                    self.render_account_banner(
+                    self.render_account_banner_text(
                         canvas,
                         UiRect::new(CONTENT_X, draw_y, CONTENT_WIDTH, ACCOUNT_BANNER_HEIGHT),
                     );
@@ -841,7 +906,7 @@ impl SettingsScreen {
                     .get(item.index)
                     .copied()
                     .unwrap_or(0.0);
-                self.render_row(canvas, item.row, vis_rect, f_prog);
+                self.render_row_text(canvas, item.row, vis_rect, f_prog);
             }
         }
 
@@ -855,12 +920,8 @@ impl SettingsScreen {
         }
     }
 
-    fn render_account_banner(&self, canvas: &mut dyn ScreenCanvas, rect: UiRect) {
-        canvas.draw_quad(
-            rect,
-            QuadStyle::solid(TvColors::BG_PAPER, 8.0).with_border(1.0, TvColors::DIVIDER),
-        );
-        let (username, server_line, seed) = match &self.session {
+    fn account_banner_info(&self) -> (&str, String, &str) {
+        match &self.session {
             Some(sess) => {
                 let user = if sess.username.is_empty() {
                     "Jellyfin User"
@@ -879,7 +940,15 @@ impl SettingsScreen {
                 "Sign in to sync playback progress and preferences".to_string(),
                 "guest",
             ),
-        };
+        }
+    }
+
+    fn render_account_banner_quads(&self, canvas: &mut dyn ScreenCanvas, rect: UiRect) {
+        canvas.draw_quad(
+            rect,
+            QuadStyle::solid(TvColors::BG_PAPER, 8.0).with_border(1.0, TvColors::DIVIDER),
+        );
+        let (_, _, seed) = self.account_banner_info();
         let badge_d = 48.0;
         let badge_rect = UiRect::new(
             rect.x + 22.0,
@@ -890,6 +959,17 @@ impl SettingsScreen {
         canvas.draw_quad(
             badge_rect,
             QuadStyle::solid(TvColors::procedural_card_color(seed), badge_d * 0.5),
+        );
+    }
+
+    fn render_account_banner_text(&self, canvas: &mut dyn ScreenCanvas, rect: UiRect) {
+        let (username, server_line, _) = self.account_banner_info();
+        let badge_d = 48.0;
+        let badge_rect = UiRect::new(
+            rect.x + 22.0,
+            rect.y + (rect.h - badge_d) * 0.5,
+            badge_d,
+            badge_d,
         );
         let initial = username
             .chars()
@@ -917,7 +997,7 @@ impl SettingsScreen {
         );
     }
 
-    fn render_row(
+    fn render_row_quads(
         &self,
         canvas: &mut dyn ScreenCanvas,
         row: SettingsRowId,
@@ -940,6 +1020,57 @@ impl SettingsScreen {
                 .with_shadow(10.0 * eased, accent_col.with_alpha(0.24 * eased)),
         );
 
+        match row {
+            SettingsRowId::MaxStreamingBitrate | SettingsRowId::BurnSubtitles => {
+                let (pill_w, pill_h) = (276.0, 44.0);
+                let pill_rect = UiRect::new(
+                    draw_rect.right() - pill_w - 24.0,
+                    draw_rect.y + (draw_rect.h - pill_h) * 0.5,
+                    pill_w,
+                    pill_h,
+                );
+                let bg = TvColors::BG_BUBBLE.lerp(TvColors::ACCENT, eased);
+                canvas.draw_quad(pill_rect, QuadStyle::solid(bg, 22.0));
+            }
+            SettingsRowId::PreferFmp4Hls => {
+                self.render_toggle_switch_quads(canvas, draw_rect, self.fmp4_toggle_anim, eased);
+            }
+            SettingsRowId::ShowBackdrops => {
+                self.render_toggle_switch_quads(
+                    canvas,
+                    draw_rect,
+                    self.backdrops_toggle_anim,
+                    eased,
+                );
+            }
+            SettingsRowId::SwitchUser | SettingsRowId::SwitchServer | SettingsRowId::SignOut => {
+                let (pill_w, pill_h) = (196.0, 44.0);
+                let pill_rect = UiRect::new(
+                    draw_rect.right() - pill_w - 24.0,
+                    draw_rect.y + (draw_rect.h - pill_h) * 0.5,
+                    pill_w,
+                    pill_h,
+                );
+                let bg = if is_destructive {
+                    TvColors::BG_RAISED_BUTTON.lerp(TvColors::ERROR_MAIN, 0.35 + 0.65 * eased)
+                } else {
+                    TvColors::BG_RAISED_BUTTON.lerp(TvColors::ACCENT, eased)
+                };
+                canvas.draw_quad(pill_rect, QuadStyle::solid(bg, 6.0));
+            }
+        }
+    }
+
+    fn render_row_text(
+        &self,
+        canvas: &mut dyn ScreenCanvas,
+        row: SettingsRowId,
+        rect: UiRect,
+        focus: f32,
+    ) {
+        let eased = ease_out_cubic(focus);
+        let draw_rect = rect.scaled_from_center(1.0 + 0.014 * eased);
+        let is_destructive = row == SettingsRowId::SignOut;
         let (text_x, max_label_w) = (draw_rect.x + 26.0, draw_rect.w - 390.0);
         let title_col = if is_destructive && eased > 0.35 {
             UiColor::rgb(0xFF, 0x8A, 0x80)
@@ -965,7 +1096,7 @@ impl SettingsScreen {
 
         match row {
             SettingsRowId::MaxStreamingBitrate => {
-                self.render_selector_pill(
+                self.render_selector_pill_text(
                     canvas,
                     draw_rect,
                     &format!("<   {}   >", self.bitrate_preset.label()),
@@ -974,33 +1105,26 @@ impl SettingsScreen {
             }
             SettingsRowId::BurnSubtitles => {
                 let (label, _) = burn_mode_info(self.settings.burn_subtitles);
-                self.render_selector_pill(canvas, draw_rect, &format!("<   {label}   >"), eased);
+                self.render_selector_pill_text(
+                    canvas,
+                    draw_rect,
+                    &format!("<   {label}   >"),
+                    eased,
+                );
             }
             SettingsRowId::PreferFmp4Hls => {
-                self.render_toggle_switch(
-                    canvas,
-                    draw_rect,
-                    self.settings.prefer_fmp4_hls,
-                    self.fmp4_toggle_anim,
-                    eased,
-                );
+                self.render_toggle_switch_text(canvas, draw_rect, self.settings.prefer_fmp4_hls);
             }
             SettingsRowId::ShowBackdrops => {
-                self.render_toggle_switch(
-                    canvas,
-                    draw_rect,
-                    self.settings.enable_backdrops,
-                    self.backdrops_toggle_anim,
-                    eased,
-                );
+                self.render_toggle_switch_text(canvas, draw_rect, self.settings.enable_backdrops);
             }
             SettingsRowId::SwitchUser | SettingsRowId::SwitchServer | SettingsRowId::SignOut => {
-                self.render_action_pill(canvas, draw_rect, row.label(), is_destructive, eased);
+                self.render_action_pill_text(canvas, draw_rect, row.label(), is_destructive, eased);
             }
         }
     }
 
-    fn render_selector_pill(
+    fn render_selector_pill_text(
         &self,
         canvas: &mut dyn ScreenCanvas,
         row_rect: UiRect,
@@ -1014,14 +1138,12 @@ impl SettingsScreen {
             pill_w,
             pill_h,
         );
-        let bg = TvColors::BG_BUBBLE.lerp(TvColors::ACCENT, eased);
         let fg = TvColors::TEXT_PRIMARY.lerp(TvColors::ACCENT_CONTRAST, eased);
         let weight = if eased > 0.4 {
             FontWeight::Bold
         } else {
             FontWeight::Medium
         };
-        canvas.draw_quad(pill_rect, QuadStyle::solid(bg, 22.0));
         canvas.draw_text(
             (pill_rect.center().0, pill_rect.y + 10.5),
             value_text,
@@ -1031,11 +1153,10 @@ impl SettingsScreen {
         );
     }
 
-    fn render_toggle_switch(
+    fn render_toggle_switch_quads(
         &self,
         canvas: &mut dyn ScreenCanvas,
         row_rect: UiRect,
-        enabled: bool,
         anim_progress: f32,
         eased_focus: f32,
     ) {
@@ -1065,19 +1186,28 @@ impl SettingsScreen {
                 knob_d * 0.5,
             ),
         );
+    }
+
+    fn render_toggle_switch_text(
+        &self,
+        canvas: &mut dyn ScreenCanvas,
+        row_rect: UiRect,
+        enabled: bool,
+    ) {
+        let track_x = row_rect.right() - 58.0 - 26.0;
         let (state_label, label_col) = if enabled {
             ("On", TvColors::ACCENT)
         } else {
             ("Off", TvColors::TEXT_SECONDARY)
         };
         canvas.draw_text(
-            (track_rect.x - 16.0, row_rect.y + (row_rect.h - 22.0) * 0.5),
+            (track_x - 16.0, row_rect.y + (row_rect.h - 22.0) * 0.5),
             state_label,
             TextStyle::new(16.5, label_col, FontWeight::Bold).with_align(TextAlign::Right),
         );
     }
 
-    fn render_action_pill(
+    fn render_action_pill_text(
         &self,
         canvas: &mut dyn ScreenCanvas,
         row_rect: UiRect,
@@ -1092,18 +1222,11 @@ impl SettingsScreen {
             pill_w,
             pill_h,
         );
-        let (bg, fg) = if destructive {
-            (
-                TvColors::BG_RAISED_BUTTON.lerp(TvColors::ERROR_MAIN, 0.35 + 0.65 * eased),
-                TvColors::TEXT_PRIMARY,
-            )
+        let fg = if destructive {
+            TvColors::TEXT_PRIMARY
         } else {
-            (
-                TvColors::BG_RAISED_BUTTON.lerp(TvColors::ACCENT, eased),
-                TvColors::TEXT_PRIMARY.lerp(TvColors::ACCENT_CONTRAST, eased),
-            )
+            TvColors::TEXT_PRIMARY.lerp(TvColors::ACCENT_CONTRAST, eased)
         };
-        canvas.draw_quad(pill_rect, QuadStyle::solid(bg, 6.0));
         canvas.draw_text(
             (pill_rect.center().0, pill_rect.y + 10.5),
             label,
@@ -1130,17 +1253,12 @@ impl SettingsScreen {
                 .with_border(1.5, TvColors::DIVIDER)
                 .with_shadow(24.0, UiColor::rgba(0, 0, 0, 150)),
         );
-        canvas.draw_text(
-            (sheet.x + 28.0, sheet.y + 24.0),
-            title,
-            TextStyle::new(24.0, TvColors::TEXT_PRIMARY, FontWeight::Bold),
-        );
         canvas.draw_quad(
             UiRect::new(sheet.x + 24.0, sheet.y + 68.0, sheet.w - 48.0, 1.0),
             QuadStyle::solid(TvColors::DIVIDER, 0.0),
         );
 
-        for (i, &(opt_label, opt_detail, is_selected)) in options.iter().enumerate() {
+        for (i, &(_, _, is_selected)) in options.iter().enumerate() {
             let opt_rect = Self::modal_option_rect(sheet, i);
             let is_focused = i == modal.focused_option;
             if is_focused {
@@ -1148,20 +1266,12 @@ impl SettingsScreen {
             } else if is_selected {
                 canvas.draw_quad(opt_rect, QuadStyle::solid(TvColors::ACTION_HOVER, 6.0));
             }
-            let (primary_col, secondary_col, check_col) = if is_focused {
-                (
-                    TvColors::ACCENT_CONTRAST,
-                    UiColor::rgba(0, 0, 0, 185),
-                    TvColors::ACCENT_CONTRAST,
-                )
-            } else {
-                (
-                    TvColors::TEXT_PRIMARY,
-                    TvColors::TEXT_SECONDARY,
-                    TvColors::ACCENT,
-                )
-            };
             if is_selected {
+                let check_col = if is_focused {
+                    TvColors::ACCENT_CONTRAST
+                } else {
+                    TvColors::ACCENT
+                };
                 paint_checkmark_glyph(
                     canvas,
                     opt_rect.x + 24.0,
@@ -1170,6 +1280,21 @@ impl SettingsScreen {
                     check_col,
                 );
             }
+        }
+
+        canvas.draw_text(
+            (sheet.x + 28.0, sheet.y + 24.0),
+            title,
+            TextStyle::new(24.0, TvColors::TEXT_PRIMARY, FontWeight::Bold),
+        );
+        for (i, &(opt_label, opt_detail, _)) in options.iter().enumerate() {
+            let opt_rect = Self::modal_option_rect(sheet, i);
+            let is_focused = i == modal.focused_option;
+            let (primary_col, secondary_col) = if is_focused {
+                (TvColors::ACCENT_CONTRAST, UiColor::rgba(0, 0, 0, 185))
+            } else {
+                (TvColors::TEXT_PRIMARY, TvColors::TEXT_SECONDARY)
+            };
             let text_x = opt_rect.x + 50.0;
             canvas.draw_text(
                 (text_x, opt_rect.y + 9.0),
@@ -1251,7 +1376,7 @@ mod tests {
         let _ = screen.handle_input(&key_down(KeyCode::Down));
         assert_eq!(screen.focused_row(), Some(SettingsRowId::ShowBackdrops));
         assert_eq!(screen.handle_input(&key_down(KeyCode::Ok)).actions.len(), 1);
-        assert!(!screen.settings().enable_backdrops);
+        assert!(screen.settings().enable_backdrops);
 
         for (expected_action, _) in [
             (AppAction::SwitchUser, 0),
@@ -1266,6 +1391,11 @@ mod tests {
         }
 
         let _ = screen.tick(0.05);
+        assert!(screen.is_animating());
+        for _ in 0..30 {
+            let _ = screen.tick(0.05);
+        }
+        assert!(!screen.is_animating());
         let mut canvas = DrawCommandList::new();
         screen.render(&mut canvas);
         for cat in SettingsCategory::ALL {
